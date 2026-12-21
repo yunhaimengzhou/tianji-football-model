@@ -1,0 +1,825 @@
+{
+  "data": {
+    "total": 67290,
+    "train_n": 55987,
+    "test_n": 11303,
+    "leagues": 38,
+    "avg_payout_test": 0.9236
+  },
+  "lambda": 1000.0,
+  "baseline_test": {
+    "label": "基线(去水概率)",
+    "n": 11303,
+    "logloss": 0.9992,
+    "brier": 0.5969,
+    "accuracy": 0.5132,
+    "pick_roi": -0.0495,
+    "pick_avg_odds": 1.937,
+    "edge>0.0": {
+      "bets": 18,
+      "hit_rate": 0.2222,
+      "avg_odds": 3.906,
+      "roi": -0.3167,
+      "profit_units": -5.7
+    },
+    "edge>0.03": {
+      "bets": 17,
+      "hit_rate": 0.2353,
+      "avg_odds": 4.016,
+      "roi": -0.2765,
+      "profit_units": -4.7
+    },
+    "edge>0.05": {
+      "bets": 17,
+      "hit_rate": 0.2353,
+      "avg_odds": 4.016,
+      "roi": -0.2765,
+      "profit_units": -4.7
+    }
+  },
+  "model_test": {
+    "label": "模型v2(逻辑回归+联赛分组)",
+    "n": 11303,
+    "logloss": 0.9988,
+    "brier": 0.5966,
+    "accuracy": 0.5117,
+    "pick_roi": -0.0529,
+    "pick_avg_odds": 1.939,
+    "edge>0.0": {
+      "bets": 1161,
+      "hit_rate": 0.2713,
+      "avg_odds": 4.577,
+      "roi": 0.0106,
+      "profit_units": 12.3
+    },
+    "edge>0.03": {
+      "bets": 276,
+      "hit_rate": 0.2101,
+      "avg_odds": 6.799,
+      "roi": -0.0253,
+      "profit_units": -6.98
+    },
+    "edge>0.05": {
+      "bets": 107,
+      "hit_rate": 0.1776,
+      "avg_odds": 10.62,
+      "roi": -0.0053,
+      "profit_units": -0.57
+    }
+  },
+  "calibration_baseline": [
+    {
+      "bin": "0.10-0.20",
+      "count": 3621,
+      "pred": 0.1624,
+      "actual": 0.1378
+    },
+    {
+      "bin": "0.20-0.30",
+      "count": 14272,
+      "pred": 0.2567,
+      "actual": 0.2539
+    },
+    {
+      "bin": "0.30-0.40",
+      "count": 6495,
+      "pred": 0.3448,
+      "actual": 0.338
+    },
+    {
+      "bin": "0.40-0.50",
+      "count": 4454,
+      "pred": 0.4464,
+      "actual": 0.4634
+    },
+    {
+      "bin": "0.50-0.60",
+      "count": 2648,
+      "pred": 0.5457,
+      "actual": 0.5619
+    },
+    {
+      "bin": "0.60-0.75",
+      "count": 1677,
+      "pred": 0.6592,
+      "actual": 0.6917
+    },
+    {
+      "bin": "0.75-1.01",
+      "count": 301,
+      "pred": 0.7922,
+      "actual": 0.8206
+    }
+  ],
+  "calibration_model": [
+    {
+      "bin": "0.10-0.20",
+      "count": 4626,
+      "pred": 0.159,
+      "actual": 0.1587
+    },
+    {
+      "bin": "0.20-0.30",
+      "count": 13123,
+      "pred": 0.2599,
+      "actual": 0.2569
+    },
+    {
+      "bin": "0.30-0.40",
+      "count": 6698,
+      "pred": 0.3405,
+      "actual": 0.3388
+    },
+    {
+      "bin": "0.40-0.50",
+      "count": 3898,
+      "pred": 0.4469,
+      "actual": 0.4597
+    },
+    {
+      "bin": "0.50-0.60",
+      "count": 2543,
+      "pred": 0.5473,
+      "actual": 0.5431
+    },
+    {
+      "bin": "0.60-0.75",
+      "count": 2034,
+      "pred": 0.6636,
+      "actual": 0.6706
+    },
+    {
+      "bin": "0.75-1.01",
+      "count": 441,
+      "pred": 0.7891,
+      "actual": 0.8095
+    }
+  ],
+  "per_league": [
+    {
+      "code": "ARG",
+      "name": "阿甲",
+      "group": "americas",
+      "total_n": 3045,
+      "train_n": 2537,
+      "test_n": 508,
+      "base_logloss": 1.0262,
+      "model_logloss": 1.0253,
+      "base_acc": 0.439,
+      "model_acc": 0.437,
+      "base_pick_roi": -0.1337,
+      "model_pick_roi": -0.1356
+    },
+    {
+      "code": "E1",
+      "name": "英冠",
+      "group": "eu_second",
+      "total_n": 3000,
+      "train_n": 2494,
+      "test_n": 506,
+      "base_logloss": 1.0348,
+      "model_logloss": 1.0378,
+      "base_acc": 0.4723,
+      "model_acc": 0.4644,
+      "base_pick_roi": -0.0776,
+      "model_pick_roi": -0.0985
+    },
+    {
+      "code": "E3",
+      "name": "英乙",
+      "group": "eu_second",
+      "total_n": 2972,
+      "train_n": 2483,
+      "test_n": 489,
+      "base_logloss": 1.0282,
+      "model_logloss": 1.0278,
+      "base_acc": 0.5031,
+      "model_acc": 0.4969,
+      "base_pick_roi": 0.0027,
+      "model_pick_roi": -0.0133
+    },
+    {
+      "code": "E2",
+      "name": "英甲",
+      "group": "eu_second",
+      "total_n": 2964,
+      "train_n": 2475,
+      "test_n": 489,
+      "base_logloss": 1.0258,
+      "model_logloss": 1.0217,
+      "base_acc": 0.4908,
+      "model_acc": 0.4867,
+      "base_pick_roi": -0.0329,
+      "model_pick_roi": -0.0436
+    },
+    {
+      "code": "EC",
+      "name": "英格兰全国联赛",
+      "group": "eu_second",
+      "total_n": 2956,
+      "train_n": 2443,
+      "test_n": 513,
+      "base_logloss": 0.9807,
+      "model_logloss": 0.982,
+      "base_acc": 0.5517,
+      "model_acc": 0.5439,
+      "base_pick_roi": 0.0182,
+      "model_pick_roi": -0.0009
+    },
+    {
+      "code": "USA",
+      "name": "美职联",
+      "group": "americas",
+      "total_n": 2873,
+      "train_n": 2338,
+      "test_n": 535,
+      "base_logloss": 1.0181,
+      "model_logloss": 1.0186,
+      "base_acc": 0.5028,
+      "model_acc": 0.5047,
+      "base_pick_roi": -0.0729,
+      "model_pick_roi": -0.0683
+    },
+    {
+      "code": "SP2",
+      "name": "西乙",
+      "group": "eu_second",
+      "total_n": 2497,
+      "train_n": 2057,
+      "test_n": 440,
+      "base_logloss": 0.9936,
+      "model_logloss": 0.9909,
+      "base_acc": 0.5455,
+      "model_acc": 0.5455,
+      "base_pick_roi": 0.0647,
+      "model_pick_roi": 0.065
+    },
+    {
+      "code": "BRA",
+      "name": "巴甲",
+      "group": "americas",
+      "total_n": 2152,
+      "train_n": 1772,
+      "test_n": 380,
+      "base_logloss": 0.9753,
+      "model_logloss": 0.9714,
+      "base_acc": 0.5421,
+      "model_acc": 0.5474,
+      "base_pick_roi": 0.0,
+      "model_pick_roi": 0.0145
+    },
+    {
+      "code": "I2",
+      "name": "意乙",
+      "group": "eu_second",
+      "total_n": 2059,
+      "train_n": 1699,
+      "test_n": 360,
+      "base_logloss": 1.0258,
+      "model_logloss": 1.0212,
+      "base_acc": 0.4694,
+      "model_acc": 0.4694,
+      "base_pick_roi": -0.0846,
+      "model_pick_roi": -0.0844
+    },
+    {
+      "code": "SP1",
+      "name": "西甲",
+      "group": "top5",
+      "total_n": 2052,
+      "train_n": 1691,
+      "test_n": 361,
+      "base_logloss": 0.9618,
+      "model_logloss": 0.961,
+      "base_acc": 0.5291,
+      "model_acc": 0.5235,
+      "base_pick_roi": -0.0401,
+      "model_pick_roi": -0.0543
+    },
+    {
+      "code": "E0",
+      "name": "英超",
+      "group": "top5",
+      "total_n": 2040,
+      "train_n": 1706,
+      "test_n": 334,
+      "base_logloss": 1.0517,
+      "model_logloss": 1.0542,
+      "base_acc": 0.4551,
+      "model_acc": 0.4491,
+      "base_pick_roi": -0.171,
+      "model_pick_roi": -0.1867
+    },
+    {
+      "code": "I1",
+      "name": "意甲",
+      "group": "top5",
+      "total_n": 2039,
+      "train_n": 1685,
+      "test_n": 354,
+      "base_logloss": 0.94,
+      "model_logloss": 0.9367,
+      "base_acc": 0.5876,
+      "model_acc": 0.5904,
+      "base_pick_roi": 0.0433,
+      "model_pick_roi": 0.051
+    },
+    {
+      "code": "F2",
+      "name": "法乙",
+      "group": "eu_second",
+      "total_n": 1876,
+      "train_n": 1597,
+      "test_n": 279,
+      "base_logloss": 1.0412,
+      "model_logloss": 1.0418,
+      "base_acc": 0.4409,
+      "model_acc": 0.448,
+      "base_pick_roi": -0.1216,
+      "model_pick_roi": -0.1034
+    },
+    {
+      "code": "MEX",
+      "name": "墨超",
+      "group": "americas",
+      "total_n": 1854,
+      "train_n": 1521,
+      "test_n": 333,
+      "base_logloss": 1.0275,
+      "model_logloss": 1.0303,
+      "base_acc": 0.4895,
+      "model_acc": 0.4895,
+      "base_pick_roi": -0.0944,
+      "model_pick_roi": -0.0999
+    },
+    {
+      "code": "T1",
+      "name": "土超",
+      "group": "eu_other",
+      "total_n": 1847,
+      "train_n": 1568,
+      "test_n": 279,
+      "base_logloss": 0.9442,
+      "model_logloss": 0.9435,
+      "base_acc": 0.5735,
+      "model_acc": 0.5663,
+      "base_pick_roi": 0.0243,
+      "model_pick_roi": 0.0066
+    },
+    {
+      "code": "F1",
+      "name": "法甲",
+      "group": "top5",
+      "total_n": 1795,
+      "train_n": 1516,
+      "test_n": 279,
+      "base_logloss": 0.99,
+      "model_logloss": 0.9929,
+      "base_acc": 0.5448,
+      "model_acc": 0.5448,
+      "base_pick_roi": 0.0022,
+      "model_pick_roi": 0.0021
+    },
+    {
+      "code": "ROU",
+      "name": "罗甲",
+      "group": "eu_other",
+      "total_n": 1722,
+      "train_n": 1425,
+      "test_n": 297,
+      "base_logloss": 0.9813,
+      "model_logloss": 0.9813,
+      "base_acc": 0.5724,
+      "model_acc": 0.5724,
+      "base_pick_roi": 0.0812,
+      "model_pick_roi": 0.0924
+    },
+    {
+      "code": "JPN",
+      "name": "日职",
+      "group": "asia",
+      "total_n": 1717,
+      "train_n": 1540,
+      "test_n": 177,
+      "base_logloss": 1.0145,
+      "model_logloss": 1.0115,
+      "base_acc": 0.4972,
+      "model_acc": 0.4972,
+      "base_pick_roi": -0.067,
+      "model_pick_roi": -0.067
+    },
+    {
+      "code": "POL",
+      "name": "波兰超",
+      "group": "eu_other",
+      "total_n": 1667,
+      "train_n": 1370,
+      "test_n": 297,
+      "base_logloss": 1.0297,
+      "model_logloss": 1.0317,
+      "base_acc": 0.4815,
+      "model_acc": 0.4815,
+      "base_pick_roi": -0.0519,
+      "model_pick_roi": -0.0508
+    },
+    {
+      "code": "B1",
+      "name": "比甲",
+      "group": "eu_other",
+      "total_n": 1664,
+      "train_n": 1396,
+      "test_n": 268,
+      "base_logloss": 0.9694,
+      "model_logloss": 0.9681,
+      "base_acc": 0.5448,
+      "model_acc": 0.556,
+      "base_pick_roi": 0.0001,
+      "model_pick_roi": 0.029
+    },
+    {
+      "code": "N1",
+      "name": "荷甲",
+      "group": "eu_other",
+      "total_n": 1664,
+      "train_n": 1376,
+      "test_n": 288,
+      "base_logloss": 1.014,
+      "model_logloss": 1.0131,
+      "base_acc": 0.5174,
+      "model_acc": 0.5139,
+      "base_pick_roi": -0.1178,
+      "model_pick_roi": -0.1265
+    },
+    {
+      "code": "D2",
+      "name": "德乙",
+      "group": "eu_second",
+      "total_n": 1656,
+      "train_n": 1377,
+      "test_n": 279,
+      "base_logloss": 1.0382,
+      "model_logloss": 1.0357,
+      "base_acc": 0.4982,
+      "model_acc": 0.4982,
+      "base_pick_roi": -0.0024,
+      "model_pick_roi": -0.0026
+    },
+    {
+      "code": "P1",
+      "name": "葡超",
+      "group": "eu_other",
+      "total_n": 1646,
+      "train_n": 1366,
+      "test_n": 280,
+      "base_logloss": 0.9274,
+      "model_logloss": 0.93,
+      "base_acc": 0.5571,
+      "model_acc": 0.5429,
+      "base_pick_roi": -0.0578,
+      "model_pick_roi": -0.0959
+    },
+    {
+      "code": "D1",
+      "name": "德甲",
+      "group": "top5",
+      "total_n": 1638,
+      "train_n": 1359,
+      "test_n": 279,
+      "base_logloss": 0.9704,
+      "model_logloss": 0.9667,
+      "base_acc": 0.5484,
+      "model_acc": 0.5556,
+      "base_pick_roi": -0.0363,
+      "model_pick_roi": -0.0175
+    },
+    {
+      "code": "CHN",
+      "name": "中超",
+      "group": "asia",
+      "total_n": 1366,
+      "train_n": 1126,
+      "test_n": 240,
+      "base_logloss": 1.0036,
+      "model_logloss": 1.0067,
+      "base_acc": 0.4958,
+      "model_acc": 0.5,
+      "base_pick_roi": -0.1206,
+      "model_pick_roi": -0.1098
+    },
+    {
+      "code": "SWE",
+      "name": "瑞典超",
+      "group": "eu_other",
+      "total_n": 1348,
+      "train_n": 1108,
+      "test_n": 240,
+      "base_logloss": 1.0075,
+      "model_logloss": 1.0087,
+      "base_acc": 0.5042,
+      "model_acc": 0.5125,
+      "base_pick_roi": -0.1195,
+      "model_pick_roi": -0.0981
+    },
+    {
+      "code": "NOR",
+      "name": "挪超",
+      "group": "eu_other",
+      "total_n": 1331,
+      "train_n": 1099,
+      "test_n": 232,
+      "base_logloss": 0.9351,
+      "model_logloss": 0.9366,
+      "base_acc": 0.5431,
+      "model_acc": 0.5474,
+      "base_pick_roi": -0.1032,
+      "model_pick_roi": -0.0926
+    },
+    {
+      "code": "G1",
+      "name": "希超",
+      "group": "eu_other",
+      "total_n": 1278,
+      "train_n": 1057,
+      "test_n": 221,
+      "base_logloss": 0.9414,
+      "model_logloss": 0.9417,
+      "base_acc": 0.543,
+      "model_acc": 0.5475,
+      "base_pick_roi": -0.0887,
+      "model_pick_roi": -0.0766
+    },
+    {
+      "code": "SC0",
+      "name": "苏超",
+      "group": "eu_second",
+      "total_n": 1241,
+      "train_n": 1028,
+      "test_n": 213,
+      "base_logloss": 0.941,
+      "model_logloss": 0.94,
+      "base_acc": 0.5352,
+      "model_acc": 0.5352,
+      "base_pick_roi": -0.0897,
+      "model_pick_roi": -0.0897
+    },
+    {
+      "code": "RUS",
+      "name": "俄超",
+      "group": "eu_other",
+      "total_n": 1216,
+      "train_n": 1104,
+      "test_n": 112,
+      "base_logloss": 1.0044,
+      "model_logloss": 0.9973,
+      "base_acc": 0.5179,
+      "model_acc": 0.5179,
+      "base_pick_roi": -0.0942,
+      "model_pick_roi": -0.0821
+    },
+    {
+      "code": "SWZ",
+      "name": "瑞士超",
+      "group": "eu_other",
+      "total_n": 1138,
+      "train_n": 926,
+      "test_n": 212,
+      "base_logloss": 0.9967,
+      "model_logloss": 0.9893,
+      "base_acc": 0.5047,
+      "model_acc": 0.5,
+      "base_pick_roi": -0.0872,
+      "model_pick_roi": -0.0991
+    },
+    {
+      "code": "DNK",
+      "name": "丹超",
+      "group": "eu_other",
+      "total_n": 1052,
+      "train_n": 866,
+      "test_n": 186,
+      "base_logloss": 1.0254,
+      "model_logloss": 1.0285,
+      "base_acc": 0.5161,
+      "model_acc": 0.5161,
+      "base_pick_roi": -0.0601,
+      "model_pick_roi": -0.0601
+    },
+    {
+      "code": "AUT",
+      "name": "奥甲",
+      "group": "eu_other",
+      "total_n": 1050,
+      "train_n": 870,
+      "test_n": 180,
+      "base_logloss": 0.9933,
+      "model_logloss": 0.9959,
+      "base_acc": 0.5167,
+      "model_acc": 0.5111,
+      "base_pick_roi": -0.0293,
+      "model_pick_roi": -0.0439
+    },
+    {
+      "code": "IRL",
+      "name": "爱尔兰超",
+      "group": "eu_other",
+      "total_n": 984,
+      "train_n": 803,
+      "test_n": 181,
+      "base_logloss": 1.0349,
+      "model_logloss": 1.039,
+      "base_acc": 0.4586,
+      "model_acc": 0.4586,
+      "base_pick_roi": -0.195,
+      "model_pick_roi": -0.1954
+    },
+    {
+      "code": "SC2",
+      "name": "苏甲",
+      "group": "eu_second",
+      "total_n": 984,
+      "train_n": 814,
+      "test_n": 170,
+      "base_logloss": 0.9617,
+      "model_logloss": 0.9603,
+      "base_acc": 0.5176,
+      "model_acc": 0.5118,
+      "base_pick_roi": -0.0864,
+      "model_pick_roi": -0.1003
+    },
+    {
+      "code": "SC1",
+      "name": "苏冠",
+      "group": "eu_second",
+      "total_n": 983,
+      "train_n": 819,
+      "test_n": 164,
+      "base_logloss": 0.999,
+      "model_logloss": 0.9964,
+      "base_acc": 0.5305,
+      "model_acc": 0.5244,
+      "base_pick_roi": -0.0107,
+      "model_pick_roi": -0.0261
+    },
+    {
+      "code": "SC3",
+      "name": "苏乙",
+      "group": "eu_second",
+      "total_n": 979,
+      "train_n": 810,
+      "test_n": 169,
+      "base_logloss": 1.0124,
+      "model_logloss": 1.014,
+      "base_acc": 0.5266,
+      "model_acc": 0.5148,
+      "base_pick_roi": 0.0062,
+      "model_pick_roi": -0.023
+    },
+    {
+      "code": "FIN",
+      "name": "芬超",
+      "group": "eu_other",
+      "total_n": 945,
+      "train_n": 766,
+      "test_n": 179,
+      "base_logloss": 1.0065,
+      "model_logloss": 1.0082,
+      "base_acc": 0.514,
+      "model_acc": 0.5028,
+      "base_pick_roi": -0.0634,
+      "model_pick_roi": -0.0906
+    }
+  ],
+  "features": [
+    "pH",
+    "pD",
+    "pA",
+    "p_diff",
+    "payout",
+    "elo_diff",
+    "form_pts_diff",
+    "form_gf_diff",
+    "form_ga_diff",
+    "venue_form_diff",
+    "rest_diff",
+    "grp_eu_second",
+    "grp_eu_other",
+    "grp_americas",
+    "grp_asia"
+  ],
+  "coef": {
+    "pH": [
+      0.153,
+      -0.0093,
+      -0.1437
+    ],
+    "pD": [
+      -0.0673,
+      0.1025,
+      -0.0352
+    ],
+    "pA": [
+      -0.1489,
+      -0.0216,
+      0.1705
+    ],
+    "p_diff": [
+      0.1525,
+      0.0054,
+      -0.1579
+    ],
+    "payout": [
+      0.0086,
+      -0.0039,
+      -0.0047
+    ],
+    "elo_diff": [
+      0.0034,
+      -0.0038,
+      0.0004
+    ],
+    "form_pts_diff": [
+      -0.0025,
+      0.0047,
+      -0.0022
+    ],
+    "form_gf_diff": [
+      -0.004,
+      -0.0074,
+      0.0114
+    ],
+    "form_ga_diff": [
+      0.0044,
+      -0.0072,
+      0.0028
+    ],
+    "venue_form_diff": [
+      -0.0015,
+      0.0026,
+      -0.001
+    ],
+    "rest_diff": [
+      -0.005,
+      0.0033,
+      0.0017
+    ],
+    "grp_eu_second": [
+      0.0188,
+      -0.0169,
+      -0.0019
+    ],
+    "grp_eu_other": [
+      0.0105,
+      -0.0069,
+      -0.0035
+    ],
+    "grp_americas": [
+      0.0074,
+      0.0011,
+      -0.0085
+    ],
+    "grp_asia": [
+      0.013,
+      -0.0053,
+      -0.0078
+    ]
+  },
+  "intercept": [
+    0.2867,
+    -0.1595,
+    -0.1271
+  ],
+  "feature_mean": {
+    "pH": 0.432336,
+    "pD": 0.260846,
+    "pA": 0.306818,
+    "p_diff": 0.125518,
+    "payout": 0.939071,
+    "elo_diff": 0.603336,
+    "form_pts_diff": -0.038609,
+    "form_gf_diff": -0.027032,
+    "form_ga_diff": -0.026797,
+    "venue_form_diff": 0.40432,
+    "rest_diff": -0.000577,
+    "grp_eu_second": 0.35894,
+    "grp_eu_other": 0.305428,
+    "grp_americas": 0.145891,
+    "grp_asia": 0.047618
+  },
+  "feature_std": {
+    "pH": 0.149212,
+    "pD": 0.041876,
+    "pA": 0.134394,
+    "p_diff": 0.280889,
+    "payout": 0.011475,
+    "elo_diff": 0.936019,
+    "form_pts_diff": 0.930125,
+    "form_gf_diff": 0.855848,
+    "form_ga_diff": 0.822771,
+    "venue_form_diff": 0.935971,
+    "rest_diff": 0.337978,
+    "grp_eu_second": 0.47969,
+    "grp_eu_other": 0.460588,
+    "grp_americas": 0.352997,
+    "grp_asia": 0.212957
+  }
+}

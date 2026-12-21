@@ -1,0 +1,363 @@
+{
+  "club_model_v3": {
+    "features": [
+      "pH",
+      "pD",
+      "pA",
+      "p_diff",
+      "payout",
+      "elo_diff",
+      "form_pts_diff",
+      "form_gf_diff",
+      "form_ga_diff",
+      "venue_form_diff",
+      "rest_diff",
+      "grp_eu_second",
+      "grp_eu_other",
+      "grp_americas",
+      "grp_asia",
+      "sot_diff",
+      "sot_against_diff",
+      "has_shots",
+      "ppg_diff",
+      "gap_releg_diff",
+      "gap_top4_diff",
+      "games_diff",
+      "consec_away",
+      "moveH",
+      "moveD",
+      "moveA",
+      "has_move"
+    ],
+    "coef": {
+      "pH": [
+        0.158,
+        -0.0067,
+        -0.1513
+      ],
+      "pD": [
+        -0.078,
+        0.1122,
+        -0.0341
+      ],
+      "pA": [
+        -0.151,
+        -0.0273,
+        0.1782
+      ],
+      "p_diff": [
+        0.1561,
+        0.0095,
+        -0.1657
+      ],
+      "payout": [
+        0.0049,
+        -0.0075,
+        0.0026
+      ],
+      "elo_diff": [
+        0.0119,
+        -0.0019,
+        -0.01
+      ],
+      "form_pts_diff": [
+        0.001,
+        -0.0074,
+        0.0064
+      ],
+      "form_gf_diff": [
+        -0.0107,
+        -0.0043,
+        0.015
+      ],
+      "form_ga_diff": [
+        -0.0061,
+        0.0002,
+        0.0059
+      ],
+      "venue_form_diff": [
+        -0.0081,
+        0.006,
+        0.002
+      ],
+      "rest_diff": [
+        -0.0011,
+        0.0033,
+        -0.0023
+      ],
+      "grp_eu_second": [
+        0.0145,
+        -0.0153,
+        0.0008
+      ],
+      "grp_eu_other": [
+        0.0086,
+        -0.0062,
+        -0.0023
+      ],
+      "grp_americas": [
+        0.0098,
+        -0.0031,
+        -0.0067
+      ],
+      "grp_asia": [
+        0.0118,
+        -0.0087,
+        -0.0031
+      ],
+      "sot_diff": [
+        0.0086,
+        -0.0093,
+        0.0006
+      ],
+      "sot_against_diff": [
+        0.0098,
+        -0.0057,
+        -0.0041
+      ],
+      "has_shots": [
+        0.005,
+        0.0045,
+        -0.0094
+      ],
+      "ppg_diff": [
+        -0.0058,
+        0.0071,
+        -0.0014
+      ],
+      "gap_releg_diff": [
+        -0.012,
+        -0.0003,
+        0.0123
+      ],
+      "gap_top4_diff": [
+        -0.012,
+        -0.0003,
+        0.0123
+      ],
+      "games_diff": [
+        0.003,
+        -0.0026,
+        -0.0004
+      ],
+      "consec_away": [
+        -0.0069,
+        -0.0013,
+        0.0083
+      ],
+      "moveH": [
+        0.032,
+        -0.0003,
+        -0.0316
+      ],
+      "moveD": [
+        -0.0108,
+        0.0169,
+        -0.0062
+      ],
+      "moveA": [
+        -0.0307,
+        -0.0068,
+        0.0375
+      ],
+      "has_move": [
+        -0.0062,
+        0.0015,
+        0.0047
+      ]
+    },
+    "intercept": [
+      0.2937,
+      -0.1635,
+      -0.1302
+    ],
+    "feature_mean": {
+      "pH": 0.433238,
+      "pD": 0.262316,
+      "pA": 0.304446,
+      "p_diff": 0.128791,
+      "payout": 0.940806,
+      "elo_diff": 0.60381,
+      "form_pts_diff": -0.040207,
+      "form_gf_diff": -0.027263,
+      "form_ga_diff": -0.028542,
+      "venue_form_diff": 0.41346,
+      "rest_diff": -0.00035,
+      "grp_eu_second": 0.364804,
+      "grp_eu_other": 0.307533,
+      "grp_americas": 0.133589,
+      "grp_asia": 0.045801,
+      "sot_diff": -0.042386,
+      "sot_against_diff": -0.042343,
+      "has_shots": 0.558162,
+      "ppg_diff": -0.024603,
+      "gap_releg_diff": -0.018217,
+      "gap_top4_diff": -0.018217,
+      "games_diff": 0.000168,
+      "consec_away": 0.198734,
+      "moveH": -0.000325,
+      "moveD": 0.000556,
+      "moveA": -0.000231,
+      "has_move": 0.430805
+    },
+    "feature_std": {
+      "pH": 0.150733,
+      "pD": 0.042023,
+      "pA": 0.136029,
+      "p_diff": 0.284047,
+      "payout": 0.012412,
+      "elo_diff": 1.036945,
+      "form_pts_diff": 0.922983,
+      "form_gf_diff": 0.84844,
+      "form_ga_diff": 0.814909,
+      "venue_form_diff": 0.929447,
+      "rest_diff": 0.336598,
+      "grp_eu_second": 0.481375,
+      "grp_eu_other": 0.461472,
+      "grp_americas": 0.340211,
+      "grp_asia": 0.209054,
+      "sot_diff": 1.334747,
+      "sot_against_diff": 1.282454,
+      "has_shots": 0.496606,
+      "ppg_diff": 0.769684,
+      "gap_releg_diff": 1.228105,
+      "gap_top4_diff": 1.228105,
+      "games_diff": 0.140328,
+      "consec_away": 0.399048,
+      "moveH": 0.019824,
+      "moveD": 0.007657,
+      "moveA": 0.017979,
+      "has_move": 0.495189
+    },
+    "ensemble_weights_model_poisson_base": [
+      0.8,
+      0.0,
+      0.2
+    ]
+  },
+  "national_team_elo": {
+    "train_n": 15532,
+    "test_n": 980,
+    "test_range": [
+      "2026-01-03",
+      "2026-11-17"
+    ],
+    "overall": {
+      "n": 980,
+      "logloss": 0.8798,
+      "accuracy": 0.6031
+    },
+    "by_category": {
+      "世界杯": {
+        "n": 104,
+        "logloss": 0.869,
+        "accuracy": 0.6058
+      },
+      "世预赛": {
+        "n": 16,
+        "logloss": 0.9368,
+        "accuracy": 0.5625
+      },
+      "其他赛事": {
+        "n": 184,
+        "logloss": 0.926,
+        "accuracy": 0.5761
+      },
+      "友谊赛": {
+        "n": 299,
+        "logloss": 0.8775,
+        "accuracy": 0.5686
+      },
+      "欧国联": {
+        "n": 253,
+        "logloss": 0.8615,
+        "accuracy": 0.6443
+      },
+      "非洲杯": {
+        "n": 124,
+        "logloss": 0.8558,
+        "accuracy": 0.6452
+      }
+    },
+    "note": "无赔率数据，无法评估 edge/ROI；仅概率模型，竞彩使用前需接 SP 校准",
+    "coef": {
+      "elo_diff": [
+        0.7437,
+        0.0041,
+        -0.7478
+      ],
+      "neutral": [
+        0.0149,
+        0.006,
+        -0.0209
+      ]
+    },
+    "intercept": [
+      0.4174,
+      -0.1942,
+      -0.2233
+    ],
+    "top_elo_2026_end": [
+      [
+        "Spain",
+        2005
+      ],
+      [
+        "Argentina",
+        1955
+      ],
+      [
+        "England",
+        1925
+      ],
+      [
+        "France",
+        1908
+      ],
+      [
+        "Morocco",
+        1852
+      ],
+      [
+        "Brazil",
+        1849
+      ],
+      [
+        "Portugal",
+        1845
+      ],
+      [
+        "Colombia",
+        1827
+      ],
+      [
+        "Belgium",
+        1826
+      ],
+      [
+        "Netherlands",
+        1820
+      ],
+      [
+        "Japan",
+        1811
+      ],
+      [
+        "Germany",
+        1800
+      ],
+      [
+        "Switzerland",
+        1792
+      ],
+      [
+        "Italy",
+        1772
+      ],
+      [
+        "Uruguay",
+        1768
+      ]
+    ]
+  }
+}

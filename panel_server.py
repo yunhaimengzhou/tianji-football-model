@@ -1,0 +1,2731 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+竞彩足球推荐面板（独立部署版）
+零依赖：仅用 Python 3 标准库（Ubuntu 22.04 自带 python3 即可运行）。
+
+数据源：
+  1. 500彩票网竞彩页（体彩盘口镜像）：胜平负/让球/比分/总进球 SP、编号、停售、单关标识
+  2. ESPN 足球接口（DraftKings 参考盘）：第二源交叉验证、近况、战绩、实时比分
+
+刷新策略：每 10 分钟自动刷新并采集 SP 快照；打开页面时数据超过 10 分钟自动触发更新；
+抓取失败保留上一份缓存并显示更新时间，不白屏。
+
+环境变量：
+  PORT                  监听端口（默认 8080）
+  HOST                  监听地址（默认 127.0.0.1）
+  DATA_DIR              缓存目录（默认脚本同目录下 data/）
+  ADMIN_TOKEN           可选；设置后 POST /api/refresh 需携带 X-Admin-Token 请求头
+  REFRESH_COOLDOWN_SEC  手动刷新最小冷却秒数（默认 60）
+"""
+import json
+import math
+import os
+import re
+import threading
+import time
+import urllib.request
+import urllib.error
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BJ = timezone(timedelta(hours=8))          # 北京时间
+PORT = int(os.environ.get("PORT", "8080"))
+HOST = os.environ.get("HOST", "127.0.0.1")
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
+REFRESH_COOLDOWN_SEC = max(10, int(os.environ.get("REFRESH_COOLDOWN_SEC", "60")))
+FEEDBACK_MAX_BYTES = 10 * 1024 * 1024      # feedback.jsonl 上限 10MB
+_FB_LOCK = threading.Lock()
+_FB_RATE = {}                              # {ip_hash: [timestamps]}
+_REFRESH_LOCK = threading.Lock()
+_LAST_MANUAL_REFRESH = 0.0
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
+CACHE_FILE = os.path.join(DATA_DIR, "cache.json")
+SNAPSHOT_FILE = os.path.join(DATA_DIR, "snapshots.jsonl")
+SIGNAL_FILE = os.path.join(DATA_DIR, "signals.jsonl")  # 公开信号影子记录
+LEDGER_FILE = os.path.join(DATA_DIR, "ledger.json")      # 战绩账本（自动结算）
+SNAPSHOT_MAX_BYTES = 500 * 1024 * 1024     # 500MB才轮转，按日期归档不覆写，保3个月数据
+
+AUTO_REFRESH_SEC = 10 * 60                 # 每 10 分钟自动刷新并采集快照
+STALE_SEC = 10 * 60                        # 打开时超过 10 分钟自动更新
+FETCH_TIMEOUT = 15
+
+UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+
+URL_500_MAIN = "https://trade.500.com/jczq/"
+URL_500_BF = "https://trade.500.com/jczq/?playid=271&g=2"    # 比分
+URL_500_JQS = "https://trade.500.com/jczq/?playid=270&g=2"   # 总进球数
+URL_500_BQC = "https://trade.500.com/jczq/?playid=272&g=2"   # 半全场
+URL_ESPN = ("https://site.api.espn.com/apis/site/v2/sports/soccer/all/"
+            "scoreboard?dates={d}&limit=300")
+URL_ESPN_LEAGUE = ("https://site.api.espn.com/apis/site/v2/sports/soccer/{lg}/"
+                   "scoreboard?dates={d}&limit=100")
+# 竞彩涉及联赛在现有 ESPN 数据源内按联赛代码补齐（2026-12-16 实测可用），
+# 不单独接新信号源；ESPN 无此联赛代码的（韩职/日乙/葡乙/波兰/乌克兰/卡塔尔等）
+# 如实暂无，不编造。all 总表有时漏场次，按联赛抓可补直播/沙盘/首发伤停。
+ESPN_LEAGUES = [
+    "jpn.1", "aus.1", "ned.2", "fra.2", "por.1", "eng.league_cup",
+    "fifa.intercontinental_cup", "fifa.cwc", "eng.1", "esp.1", "ita.1",
+    "ger.1", "fra.1", "ned.1", "uefa.champions", "uefa.europa",
+    "uefa.europa.conf", "esp.copa_del_rey", "ita.coppa_italia",
+    "ger.dfb_pokal", "fra.coupe_de_france", "eng.fa", "eng.2", "esp.2",
+    "ita.2", "ger.2", "sco.1", "bel.1", "tur.1", "mex.1", "usa.1",
+    "bra.1", "arg.1", "chn.1", "aut.1", "sui.1", "den.1", "nor.1",
+    "swe.1", "cze.1", "gre.1", "rus.1", "ksa.1", "tha.1", "idn.1",
+    "mys.1", "sgp.1", "chi.1", "col.1", "per.1", "uru.1", "rsa.1",
+    "concacaf.champions", "caf.champions", "afc.champions",
+]
+
+# 中文队名 -> ESPN 英文名关键词（用于双源匹配；只作辅助，匹配不到不硬凑）
+CN2EN = {
+    "福伦丹": "volendam", "埃因": "eindhoven", "埃门": "emmen",
+    "赫尔城": "hull", "热刺": "tottenham", "西班牙人": "espanyol",
+    "塞尔塔": "celta", "本菲卡": "benfica", "布拉加": "braga",
+    "索肖": "sochaux", "蒙彼利埃": "montpellier", "阿德莱德": "adelaide",
+    "布里斯班": "brisbane", "尤文图斯": "juventus", "蒙扎": "monza",
+    "曼城": "manchester city", "曼联": "manchester united",
+    "利物浦": "liverpool", "阿森纳": "arsenal", "切尔西": "chelsea",
+    "纽卡斯尔": "newcastle", "阿斯顿维拉": "aston villa",
+    "西汉姆联": "west ham", "布莱顿": "brighton", "埃弗顿": "everton",
+    "莱斯特城": "leicester", "狼队": "wolves", "富勒姆": "fulham",
+    "伯恩茅斯": "bournemouth", "水晶宫": "crystal palace",
+    "诺丁汉森林": "nottingham", "布伦特福德": "brentford",
+    "皇家马德里": "real madrid", "皇马": "real madrid",
+    "巴塞罗那": "barcelona", "巴萨": "barcelona",
+    "马德里竞技": "atletico", "马竞": "atletico",
+    "塞维利亚": "sevilla", "皇家贝蒂斯": "betis", "贝蒂斯": "betis",
+    "比利亚雷亚尔": "villarreal", "皇家社会": "real sociedad",
+    "毕尔巴鄂": "athletic", "瓦伦西亚": "valencia",
+    "赫罗纳": "girona", "奥萨苏纳": "osasuna", "马洛卡": "mallorca",
+    "国际米兰": "inter", "国米": "inter", "米兰": "ac milan",
+    "那不勒斯": "napoli", "罗马": "roma", "拉齐奥": "lazio",
+    "亚特兰大": "atalanta", "佛罗伦萨": "fiorentina",
+    "博洛尼亚": "bologna", "都灵": "torino", "乌迪内斯": "udinese",
+    "热那亚": "genoa", "拜仁慕尼黑": "bayern", "拜仁": "bayern",
+    "多特蒙德": "dortmund", "莱比锡": "leipzig",
+    "勒沃库森": "leverkusen", "斯图加特": "stuttgart",
+    "法兰克福": "frankfurt", "沃尔夫斯堡": "wolfsburg",
+    "巴黎圣日耳曼": "paris saint-germain", "巴黎": "paris saint-germain",
+    "马赛": "marseille", "摩纳哥": "monaco", "里尔": "lille",
+    "里昂": "lyon", "尼斯": "nice", "朗斯": "lens", "雷恩": "rennes",
+    "波尔图": "porto", "葡萄牙体育": "sporting", "里斯本竞技": "sporting",
+    "阿贾克斯": "ajax", "埃因霍温": "psv", "费耶诺德": "feyenoord",
+    "阿尔克马尔": "az alkmaar", "特温特": "twente",
+    "凯尔特人": "celtic", "流浪者": "rangers",
+    "加拉塔萨雷": "galatasaray", "费内巴切": "fenerbahce",
+    "贝西克塔斯": "besiktas", "布鲁日": "brugge", "安德莱赫特": "anderlecht",
+    "巴黎圣曼": "paris saint-germain", "马姆洛迪": "mamelodi",
+    "大阪钢巴": "gamba", "柏太阳神": "kashiwa", "鹿岛鹿角": "kashima",
+    "町田泽维": "machida", "桑德兰": "sunderland", "维迪斯": "vitesse",
+    "川崎前锋": "kawasaki", "横滨水手": "yokohama", "浦和红钻": "urawa",
+    "名古屋鲸八": "nagoya", "广岛三箭": "hiroshima", "神户胜利船": "vissel",
+    "东京FC": "tokyo", "大阪樱花": "cerezo", "京都不死鸟": "kyoto",
+    "福冈黄蜂": "avispa", "札幌冈萨多": "sapporo", "鸟栖沙岩": "tosu",
+    "墨尔本胜利": "melbourne victory", "墨尔本城": "melbourne city",
+    "悉尼": "sydney", "西悉尼流浪者": "western sydney",
+    "珀斯光荣": "perth", "惠灵顿凤凰": "wellington",
+    "中央海岸水手": "central coast", "纽卡斯尔喷气机": "newcastle jets",
+    "布里斯班狮吼": "brisbane", "阿德莱德联": "adelaide",
+    "西部联": "western united", "麦克阿瑟FC": "macarthur",
+    "中日德兰": "midtjylland", "斯海杜克": "hajduk", "贝红星": "red star",
+    "特拉布宗": "trabzonspor", "根特": "gent", "布兰": "brann",
+    "赫塔费": "getafe", "弗洛西诺": "frosinone", "图卢兹": "toulouse",
+    "纽伦堡": "nurnberg", "奥斯纳": "osnabruck", "格拉夫": "graafschap",
+    "赫拉克勒": "heracles", "不来梅": "werder", "西布罗姆": "west bromwich",
+    "谢菲联": "sheffield united", "温哥华": "vancouver", "新英格兰": "new england",
+    "珀斯": "perth", "悉尼FC": "sydney",
+}
+
+
+def now_bj():
+    return datetime.now(BJ)
+
+
+def fetch_bytes(url, timeout=FETCH_TIMEOUT):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Accept": "text/html,application/json,*/*",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def fetch_text_gbk(url):
+    raw = fetch_bytes(url)
+    for enc in ("gbk", "gb2312", "utf-8"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("gbk", "ignore")
+
+
+def fnum(x):
+    try:
+        v = float(x)
+        return v if v > 1.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- 500 解析
+def _attrs(chunk):
+    return dict(re.findall(r'data-([a-zA-Z]+)="([^"]*)"', chunk[:1500]))
+
+
+def _odds_by_type(chunk, types):
+    """返回 {type: {value: sp}}"""
+    out = {t: {} for t in types}
+    for m in re.finditer(
+            r'data-type="([a-z]+)"\s+data-value="([^"]*)"\s+data-sp="([0-9.]+)"',
+            chunk):
+        t, v, sp = m.group(1), m.group(2), fnum(m.group(3))
+        if t in out and sp:
+            out[t][v] = sp
+    return out
+
+
+def parse_500(html):
+    """把 500 竞彩页解析成 {fixtureid: match_dict}（只取页面自带字段）。"""
+    matches = {}
+    if not html:
+        return matches
+    chunks = html.split('<tr class="bet-tb-tr"')[1:]
+    for chunk in chunks:
+        a = _attrs(chunk)
+        fid = a.get("fixtureid") or a.get("id")
+        if not fid or not a.get("matchnum"):
+            continue
+        sub = {}
+        for kv in (a.get("subactive") or "").split(","):
+            if ":" in kv:
+                k, v = kv.split(":", 1)
+                sub[k] = v.strip() == "1"
+        ranks = re.findall(r'title="排名第(\d+)"', chunk[:3000])
+        odds = _odds_by_type(chunk, ("nspf", "spf", "bf", "jqs", "bqc"))
+        m = matches.get(fid)
+        if m is None:
+            m = {
+                "id": "jc-" + fid,
+                "isJc": True,
+                "jcCode": a.get("matchnum"),
+                "league": a.get("simpleleague") or "",
+                "home": a.get("homesxname") or "",
+                "away": a.get("awaysxname") or "",
+                "homeRank": int(ranks[0]) if len(ranks) > 0 else None,
+                "awayRank": int(ranks[1]) if len(ranks) > 1 else None,
+                "processDate": a.get("processdate") or "",
+                "matchDate": a.get("matchdate") or "",
+                "matchTime": a.get("matchtime") or "",
+                "buyEndTime": a.get("buyendtime") or "",
+                "handicap": _to_int(a.get("rangqiu")),
+                "isActive": a.get("isactive") == "1",
+                "isEnd": a.get("isend") == "1",
+                "singleSpf": bool(sub.get("nspfdg")),
+                "singleBf": bool(sub.get("bfdg")),
+                "odds": {}, "handicapOdds": {}, "scoreOdds": {}, "goalOdds": {},
+                "halfOdds": {},
+            }
+            matches[fid] = m
+        if odds["nspf"]:
+            m["odds"] = {"home": odds["nspf"].get("3"),
+                         "draw": odds["nspf"].get("1"),
+                         "away": odds["nspf"].get("0")}
+        if odds["spf"]:
+            m["handicapOdds"] = {"home": odds["spf"].get("3"),
+                                 "draw": odds["spf"].get("1"),
+                                 "away": odds["spf"].get("0")}
+        if odds["bf"]:
+            m["scoreOdds"] = odds["bf"]
+        if odds["jqs"]:
+            m["goalOdds"] = odds["jqs"]
+        if odds["bqc"]:
+            m["halfOdds"] = odds["bqc"]
+    return matches
+
+
+def _to_int(x):
+    try:
+        return int(float(x))
+    except (TypeError, ValueError):
+        return 0
+
+
+# ---------------------------------------------------------------- ESPN 解析
+def american_to_decimal(v):
+    try:
+        n = float(str(v).replace("+", ""))
+    except (TypeError, ValueError):
+        return None
+    if n == 0:
+        return None
+    return round(1 + (n / 100 if n > 0 else 100 / abs(n)), 3)
+
+
+def parse_espn(payload):
+    events = []
+    for e in (payload or {}).get("events", []) or []:
+        try:
+            comp = (e.get("competitions") or [{}])[0]
+            home = away = None
+            for c in comp.get("competitors", []):
+                team = c.get("team", {})
+                info = {
+                    "id": str(team.get("id") or ""),
+                    "name": team.get("displayName") or "", "loc": team.get("location") or "",
+                    "form": c.get("form") or "",
+                    "record": ((c.get("records") or [{}])[0].get("summary")
+                               or ""),
+                    "score": c.get("score"),
+                    "stats": {st.get("name"): st.get("displayValue")
+                              for st in c.get("statistics", []) or []
+                              if st.get("name")},
+                }
+                if c.get("homeAway") == "home":
+                    home = info
+                else:
+                    away = info
+            if not home or not away:
+                continue
+            kickoff_utc = datetime.strptime(
+                e["date"], "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc)
+            status = e.get("status", {}).get("type", {})
+            odds = (comp.get("odds") or [{}])[0] or {}
+            ml = odds.get("moneyline") or {}
+
+            def ml_odds(side):
+                node = (ml.get(side) or {})
+                for phase in ("close", "open"):
+                    v = american_to_decimal((node.get(phase) or {}).get("odds"))
+                    if v:
+                        return v
+                return None
+
+            total = odds.get("total") or {}
+
+            def total_odds(side):
+                node = (total.get(side) or {})
+                for phase in ("close", "open"):
+                    v = american_to_decimal((node.get(phase) or {}).get("odds"))
+                    if v:
+                        return v
+                return None
+
+            live_events = []
+            for d in comp.get("details", []) or []:
+                try:
+                    tid = str((d.get("team") or {}).get("id") or "")
+                    live_events.append({
+                        "type": (d.get("type") or {}).get("text") or "",
+                        "clock": (d.get("clock") or {}).get(
+                            "displayValue") or "",
+                        "side": ("home" if tid == home["id"] else
+                                 "away" if tid == away["id"] else ""),
+                        "scoring": bool(d.get("scoringPlay")),
+                        "yellow": bool(d.get("yellowCard")),
+                        "red": bool(d.get("redCard")),
+                        "penalty": bool(d.get("penaltyKick")),
+                        "ownGoal": bool(d.get("ownGoal")),
+                        "players": [a.get("displayName") or ""
+                                    for a in d.get("athletesInvolved",
+                                                   []) or []],
+                    })
+                except Exception:
+                    continue
+            events.append({
+                "espnId": e.get("id"),
+                "kickoffBj": kickoff_utc.astimezone(BJ),
+                "homeEn": home["name"], "awayEn": away["name"],
+                "venueCity": ((comp.get("venue") or {}).get("address") or {}).get("city") or "",
+                "venueCountry": ((comp.get("venue") or {}).get("address") or {}).get("country") or "",
+                "homeLoc": home.get("loc") or "", "awayLoc": away.get("loc") or "",
+                "homeForm": home["form"], "awayForm": away["form"],
+                "homeRecord": home["record"], "awayRecord": away["record"],
+                "homeScore": home["score"], "awayScore": away["score"],
+                "state": status.get("state") or "pre",
+                "statusDetail": status.get("shortDetail") or "",
+                "clock": e.get("status", {}).get("displayClock") or "",
+                "liveEvents": live_events,
+                "liveStats": {"home": home["stats"],
+                              "away": away["stats"]},
+                "note": comp.get("altGameNote") or "",
+                "refOdds": {"home": ml_odds("home"), "draw": ml_odds("draw"),
+                            "away": ml_odds("away")},
+                "overUnder": odds.get("overUnder"),
+                "overOdds": total_odds("over"),
+                "underOdds": total_odds("under"),
+                "provider": (odds.get("provider") or {}).get("name")
+                            or "DraftKings",
+            })
+        except Exception:
+            continue
+    return events
+
+
+def _espn_urls(deltas, leagues=False):
+    today = now_bj().date()
+    urls = [URL_ESPN.format(d=(today + timedelta(days=x)).strftime("%Y%m%d"))
+            for x in deltas]
+    if leagues:
+        for lg in ESPN_LEAGUES:
+            for x in deltas:
+                urls.append(URL_ESPN_LEAGUE.format(
+                    lg=lg, d=(today + timedelta(days=x)).strftime("%Y%m%d")))
+    return urls
+
+
+def _fetch_espn_events(urls):
+    """并发抓 ESPN 总表+按联赛比分牌，合并去重；单源失败不拖垮整体。"""
+    from concurrent.futures import ThreadPoolExecutor
+    seen, events, errors = set(), [], []
+
+    def one(url):
+        payload = json.loads(fetch_bytes(url).decode("utf-8", "ignore"))
+        return parse_espn(payload)
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        for fut in [pool.submit(one, u) for u in urls]:
+            try:
+                for ev in fut.result():
+                    if ev["espnId"] not in seen:
+                        seen.add(ev["espnId"])
+                        events.append(ev)
+            except Exception as exc:
+                errors.append("ESPN: %s" % exc)
+    return events, errors
+
+
+def fetch_espn():
+    """总表抓昨天至+3天；竞彩联赛按代码补抓昨天至明天，合并去重。"""
+    events, errors = _fetch_espn_events(_espn_urls((-3, -2, -1, 0, 1, 2, 3)))
+    extra, _ = _fetch_espn_events(
+        [u for u in _espn_urls((-1, 0, 1), leagues=True) if "/all/" not in u])
+    seen = {e["espnId"] for e in events}
+    for ev in extra:
+        if ev["espnId"] not in seen:
+            seen.add(ev["espnId"])
+            events.append(ev)
+    return events, errors
+
+
+# ---------------------------------------------------------------- 模型计算
+def devig(odds):
+    """赔率去水：返回 (概率dict, 返还率)。odds 为 {key: decimal}。"""
+    inv = {k: 1.0 / v for k, v in odds.items() if v and v > 1}
+    if len(inv) < 2:
+        return {}, None
+    s = sum(inv.values())
+    # 加法去水（等额扣水）：3 项盘修热门低估/冷门高估偏差；多项盘用乘法避免地板抬高冷门。
+    if len(inv) <= 3:
+        adj = (s - 1.0) / len(inv)
+        probs = {k: max(0.005, v - adj) for k, v in inv.items()}
+    else:
+        probs = {k: v / s for k, v in inv.items()}  # 多项盘用乘法，避免地板抬高冷门
+    tot = sum(probs.values())
+    return {k: v / tot for k, v in probs.items()}, round(1.0 / s, 4)
+
+
+def rating_of(prob, disagree=False):
+    if prob >= 0.60:
+        r = "推荐"
+    elif prob >= 0.48:
+        r = "谨慎"
+    else:
+        r = "观望"
+    if disagree:
+        r = {"推荐": "谨慎", "谨慎": "观望", "观望": "观望"}[r]
+    return r
+
+
+def stars_of(prob, disagree=False):
+    s = 5 if prob >= 0.70 else 4 if prob >= 0.60 else 3 if prob >= 0.52 \
+        else 2 if prob >= 0.45 else 1
+    return max(1, s - (1 if disagree else 0))
+
+
+PICK_LABEL = {"home": "主胜", "draw": "平局", "away": "客胜"}
+
+
+def score_group(label):
+    if "胜" in label:
+        return "home"
+    if "平" in label:
+        return "draw"
+    if "负" in label:
+        return "away"
+    try:
+        h, a = (int(x) for x in label.split(":"))
+    except Exception:
+        return "other"
+    return "home" if h > a else "draw" if h == a else "away"
+
+
+# ---------------------------------------------------------------- 天机模型
+# club_model_v3 系数（football-model-v1.zip / model_coefficients.json）。
+# 诚实标注：这是影子校准模型，仅小幅校准去水概率，回测未打穿水位；
+# 不影响现有推荐评级/信心星/主推逻辑。面板实时可得特征用真实值
+# （pH/pD/pA/p_diff/payout/联赛分组/赔率变化 move），实时不可得特征
+# （elo/form/rest/xG代理/战意等）用 feature_mean 填充（标准化后为 0）。
+# 集成：0.8*模型 + 0.2*去水概率（poisson 权重为 0）。
+SHADOW_MODEL = {'features': ['pH',
+              'pD',
+              'pA',
+              'p_diff',
+              'payout',
+              'elo_diff',
+              'form_pts_diff',
+              'form_gf_diff',
+              'form_ga_diff',
+              'venue_form_diff',
+              'rest_diff',
+              'grp_eu_second',
+              'grp_eu_other',
+              'grp_americas',
+              'grp_asia',
+              'sot_diff',
+              'sot_against_diff',
+              'has_shots',
+              'ppg_diff',
+              'gap_releg_diff',
+              'gap_top4_diff',
+              'games_diff',
+              'consec_away',
+              'moveH',
+              'moveD',
+              'moveA',
+              'has_move'],
+ 'coef': {'pH': [0.158, -0.0067, -0.1513],
+          'pD': [-0.078, 0.1122, -0.0341],
+          'pA': [-0.151, -0.0273, 0.1782],
+          'p_diff': [0.1561, 0.0095, -0.1657],
+          'payout': [0.0049, -0.0075, 0.0026],
+          'elo_diff': [0.0119, -0.0019, -0.01],
+          'form_pts_diff': [0.001, -0.0074, 0.0064],
+          'form_gf_diff': [-0.0107, -0.0043, 0.015],
+          'form_ga_diff': [-0.0061, 0.0002, 0.0059],
+          'venue_form_diff': [-0.0081, 0.006, 0.002],
+          'rest_diff': [-0.0011, 0.0033, -0.0023],
+          'grp_eu_second': [0.0145, -0.0153, 0.0008],
+          'grp_eu_other': [0.0086, -0.0062, -0.0023],
+          'grp_americas': [0.0098, -0.0031, -0.0067],
+          'grp_asia': [0.0118, -0.0087, -0.0031],
+          'sot_diff': [0.0086, -0.0093, 0.0006],
+          'sot_against_diff': [0.0098, -0.0057, -0.0041],
+          'has_shots': [0.005, 0.0045, -0.0094],
+          'ppg_diff': [-0.0058, 0.0071, -0.0014],
+          'gap_releg_diff': [-0.012, -0.0003, 0.0123],
+          'gap_top4_diff': [-0.012, -0.0003, 0.0123],
+          'games_diff': [0.003, -0.0026, -0.0004],
+          'consec_away': [-0.0069, -0.0013, 0.0083],
+          'moveH': [0.032, -0.0003, -0.0316],
+          'moveD': [-0.0108, 0.0169, -0.0062],
+          'moveA': [-0.0307, -0.0068, 0.0375],
+          'has_move': [-0.0062, 0.0015, 0.0047]},
+ 'intercept': [0.2937, -0.1635, -0.1302],
+ 'feature_mean': {'pH': 0.433238,
+                  'pD': 0.262316,
+                  'pA': 0.304446,
+                  'p_diff': 0.128791,
+                  'payout': 0.940806,
+                  'elo_diff': 0.60381,
+                  'form_pts_diff': -0.040207,
+                  'form_gf_diff': -0.027263,
+                  'form_ga_diff': -0.028542,
+                  'venue_form_diff': 0.41346,
+                  'rest_diff': -0.00035,
+                  'grp_eu_second': 0.364804,
+                  'grp_eu_other': 0.307533,
+                  'grp_americas': 0.133589,
+                  'grp_asia': 0.045801,
+                  'sot_diff': -0.042386,
+                  'sot_against_diff': -0.042343,
+                  'has_shots': 0.558162,
+                  'ppg_diff': -0.024603,
+                  'gap_releg_diff': -0.018217,
+                  'gap_top4_diff': -0.018217,
+                  'games_diff': 0.000168,
+                  'consec_away': 0.198734,
+                  'moveH': -0.000325,
+                  'moveD': 0.000556,
+                  'moveA': -0.000231,
+                  'has_move': 0.430805},
+ 'feature_std': {'pH': 0.150733,
+                 'pD': 0.042023,
+                 'pA': 0.136029,
+                 'p_diff': 0.284047,
+                 'payout': 0.012412,
+                 'elo_diff': 1.036945,
+                 'form_pts_diff': 0.922983,
+                 'form_gf_diff': 0.84844,
+                 'form_ga_diff': 0.814909,
+                 'venue_form_diff': 0.929447,
+                 'rest_diff': 0.336598,
+                 'grp_eu_second': 0.481375,
+                 'grp_eu_other': 0.461472,
+                 'grp_americas': 0.340211,
+                 'grp_asia': 0.209054,
+                 'sot_diff': 1.334747,
+                 'sot_against_diff': 1.282454,
+                 'has_shots': 0.496606,
+                 'ppg_diff': 0.769684,
+                 'gap_releg_diff': 1.228105,
+                 'gap_top4_diff': 1.228105,
+                 'games_diff': 0.140328,
+                 'consec_away': 0.399048,
+                 'moveH': 0.019824,
+                 'moveD': 0.007657,
+                 'moveA': 0.017979,
+                 'has_move': 0.495189},
+ 'ensemble_weights_model_poisson_base': [0.8, 0.0, 0.2]}
+
+_LEAGUE_GROUPS = {
+    "eu_second": {"英冠", "英甲", "英乙", "英格兰全国联赛", "苏超", "苏冠",
+                  "苏甲", "苏乙", "德乙", "意乙", "西乙", "法乙"},
+    "eu_other": {"荷甲", "荷乙", "葡超", "比甲", "土超", "希超", "奥甲",
+                 "丹超", "芬超", "爱尔兰超", "挪超", "波兰超", "罗甲",
+                 "俄超", "瑞典超", "瑞士超", "克罗地亚甲", "捷克甲",
+                 "乌克兰超", "匈牙利甲", "塞尔维亚超"},
+    "americas": {"阿甲", "巴甲", "墨超", "美职联", "智利甲", "哥伦比亚甲"},
+    "asia": {"中超", "日职", "日乙", "韩职", "澳超", "沙特联"},
+}
+# top5（英超/西甲/意甲/德甲/法甲）为基准组，四组哑变量均为 0；
+# 国家队/杯赛/未知联赛同样为基准组，影子概率仅作参考。
+
+# 每场首次快照的去水概率 {match_id: {home,draw,away}}，用于赔率变化 move。
+FIRST_PROBS = {}
+
+
+def _load_first_probs():
+    """启动时从快照文件恢复各场首次去水概率（只读首现行）。"""
+    try:
+        with open(SNAPSHOT_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                mid = row.get("id")
+                if mid and mid not in FIRST_PROBS:
+                    probs, _ = devig(row.get("odds") or {})  # 用当前口径现算，避免旧快照口径混用假异动
+                    if len(probs) == 3:
+                        FIRST_PROBS[mid] = probs
+    except Exception:
+        pass
+
+
+def shadow_probs(m):
+    """计算天机模型概率与 edge，写入 m['modelProbs']/m['modelEdge']。"""
+    probs, odds = m.get("probs") or {}, m.get("odds") or {}
+    if len(probs) < 3 or not all(odds.get(k) for k in ("home", "draw", "away")):
+        m["modelProbs"] = None
+        m["modelEdge"] = None
+        m["modelBestEdge"] = None
+        m["valueTip"] = None
+        return
+    first = FIRST_PROBS.get(m.get("id"))
+    has_move = 1.0 if first else 0.0
+    league = m.get("league") or ""
+    feats = {
+        "pH": probs["home"], "pD": probs["draw"], "pA": probs["away"],
+        "p_diff": probs["home"] - probs["away"],
+        "payout": max(0.90, min(0.96, m.get("payoutRate") or SHADOW_MODEL["feature_mean"]["payout"])),  # 线上SP返还率约0.88为分布外，截断对齐训练分布
+        "moveH": (probs["home"] - first["home"]) if first else 0.0,
+        "moveD": (probs["draw"] - first["draw"]) if first else 0.0,
+        "moveA": (probs["away"] - first["away"]) if first else 0.0,
+        "has_move": has_move,
+    }
+    for g, names in _LEAGUE_GROUPS.items():
+        feats["grp_" + g] = 1.0 if league in names else 0.0
+    mean, std = SHADOW_MODEL["feature_mean"], SHADOW_MODEL["feature_std"]
+    logits = list(SHADOW_MODEL["intercept"])
+    for name in SHADOW_MODEL["features"]:
+        x = feats.get(name, mean[name])          # 不可得特征用均值填充
+        z = (x - mean[name]) / (std[name] or 1.0)
+        coef = SHADOW_MODEL["coef"][name]
+        for i in range(3):
+            logits[i] += coef[i] * z
+    mx = max(logits)
+    exps = [math.exp(v - mx) for v in logits]
+    tot = sum(exps)
+    keys = ("home", "draw", "away")
+    # 线上部分历史特征缺失填均值，模型权重由 0.8 收缩至 0.5 向去水基准靠拢。
+    w_model, _w_poi, w_base = 0.5, 0.0, 0.5
+    model = {k: round((w_model * (exps[i] / tot) + w_base * probs[k])
+                       / (w_model + w_base), 4)
+             for i, k in enumerate(keys)}
+    m["modelProbs"] = model
+    m["modelEdge"] = {k: round(model[k] * odds[k] - 1, 4) for k in keys}
+    best = max(keys, key=lambda k: m["modelEdge"][k])
+    m["modelBestEdge"] = {"key": best, "label": PICK_LABEL[best],
+                          "edge": m["modelEdge"][best]}
+    # 价值推荐层：只做提示，不改主推/评级/账本锁定口径。
+    best_edge = m["modelEdge"][best]
+    pick = m.get("pick")
+    pick_odds = odds.get(pick) if pick else None
+    pick_edge = m["modelEdge"].get(pick) if pick else None
+    hot_low = bool(pick_odds and pick_odds < 1.50
+                   and pick_edge is not None and pick_edge < 0)
+    if best_edge > -0.02:
+        kind = "candidate"
+        text = "价值候选：%s 赔率%.2f 价值差%+.1f%%" % (
+            PICK_LABEL[best], odds[best], best_edge * 100)
+        if hot_low and best != pick:
+            text += " · 热门低赔·不适合串关"
+    elif best_edge < -0.08:
+        kind, text = "none", "无价值·观望（最高价值差%+.1f%%）" % (best_edge * 100)
+    elif hot_low:
+        kind, text = "hot", "热门低赔·不适合串关（主推价值差%+.1f%%）" % (pick_edge * 100)
+    else:
+        kind = "weak"
+        text = "价值不足·谨慎（最高价值差%+.1f%%）" % (best_edge * 100)
+    m["valueTip"] = {"kind": kind, "key": best, "label": PICK_LABEL[best],
+                     "odds": odds[best], "edge": best_edge, "text": text}
+
+
+def append_snapshots(data):
+    """把竞彩在售场次快照追加到 snapshots.jsonl。失败不拖垮面板。"""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        if (os.path.exists(SNAPSHOT_FILE)
+                and os.path.getsize(SNAPSHOT_FILE) > SNAPSHOT_MAX_BYTES):
+            os.replace(SNAPSHOT_FILE, SNAPSHOT_FILE + "." + now_bj().strftime("%Y%m%d%H%M%S"))
+        rows = []
+        for m in data.get("matches", []):
+            if not m.get("isJc"):
+                continue
+            rows.append({
+                "fetchedAt": data.get("fetchedAt"),
+                "fetchedTs": data.get("fetchedTs"),
+                "id": m.get("id"), "jcCode": m.get("jcCode"),
+                "league": m.get("league"), "home": m.get("home"),
+                "away": m.get("away"), "kickoff": m.get("kickoff"),
+                "buyEndTime": m.get("buyEndTime"),
+                "handicap": m.get("handicap"),
+                "odds": m.get("odds"), "handicapOdds": m.get("handicapOdds"),
+                "scoreOdds": m.get("scoreOdds"), "goalOdds": m.get("goalOdds"),
+                "halfOdds": m.get("halfOdds"),
+                "refOdds": m.get("refOdds"),
+                "sourceAgree": m.get("sourceAgree"),
+                "probs": m.get("probs"), "refProbs": m.get("refProbs"),
+                "payoutRate": m.get("payoutRate"),
+                "rating": m.get("rating"), "confidence": m.get("confidence"),
+                "pick": m.get("pick"),
+                "modelProbs": m.get("modelProbs"),
+                "modelProbsRaw": m.get("modelProbsRaw"),
+                "modelEdge": m.get("modelEdge"),
+                "state": m.get("state"),
+                "homeScore": m.get("homeScore"), "awayScore": m.get("awayScore"),
+            })
+        if rows:
+            with open(SNAPSHOT_FILE, "a", encoding="utf-8") as f:
+                for row in rows:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            for row in rows:      # 首次快照概率供后续 move 计算
+                if row["id"] not in FIRST_PROBS and len(row["probs"] or {}) == 3:
+                    FIRST_PROBS[row["id"]] = row["probs"]
+        return len(rows)
+    except Exception:
+        return 0
+
+
+# ---------------------------------------------------------------- 公开信号（影子）
+# SP 为主信号；以下公开信号只作辅助特征影子记录/回测验证，
+# 不改推荐评级与账本。抓不到如实记 None/暂无，绝不编造。
+_GEO_CACHE, _WX_CACHE, _SUM_CACHE, _STAND_CACHE = {}, {}, {}, {}
+_NEWS_CACHE = {"ts": 0, "articles": []}
+_DENSITY_CACHE = {"day": "", "counts": {}}
+_SIGNAL_FIRST = {}
+_GEO_BUDGET = {"n": 0}
+
+def _get_json(url, timeout=8):
+    return json.loads(fetch_bytes(url, timeout=timeout).decode("utf-8", "ignore"))
+
+def _geocode(place):
+    place = (place or "").strip()
+    if not place:
+        return None
+    if place in _GEO_CACHE:
+        return _GEO_CACHE[place]
+    if _GEO_BUDGET["n"] >= 40:
+        return None
+    _GEO_BUDGET["n"] += 1
+    try:
+        import urllib.parse as _up
+        d = _get_json("https://geocoding-api.open-meteo.com/v1/search?count=1&language=en&name=" + _up.quote(place))
+        r = (d.get("results") or [None])[0]
+        v = (r["latitude"], r["longitude"]) if r else None
+    except Exception:
+        v = None
+    _GEO_CACHE[place] = v
+    return v
+
+def _weather(city, country, kickoff):
+    key = (city or "") + "|" + (country or "")
+    if not city:
+        return None
+    hit = _WX_CACHE.get(key)
+    if hit and time.time() - hit[0] < 3600:
+        hourly = hit[1]
+    else:
+        geo = _geocode(city + (", " + country if country else ""))
+        if not geo:
+            return None
+        try:
+            d = _get_json("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+                          "&hourly=temperature_2m,precipitation_probability,wind_speed_10m"
+                          "&timezone=Asia%%2FShanghai&forecast_days=6" % geo)
+            hourly = d.get("hourly") or {}
+        except Exception:
+            return None
+        _WX_CACHE[key] = (time.time(), hourly)
+    times = hourly.get("time") or []
+    if not times:
+        return None
+    target = (kickoff or "")[:13].replace(" ", "T")
+    if len(target) == 13:
+        target += ":00"
+    try:
+        t_dt = datetime.fromisoformat(target) if target else None
+        idx = min(range(len(times)), key=lambda i: abs(
+            (datetime.fromisoformat(times[i]) - t_dt).total_seconds())
+            ) if t_dt else 0
+    except Exception:
+        idx = 0
+    def at(k):
+        arr = hourly.get(k) or []
+        return arr[idx] if idx < len(arr) else None
+    return {"city": city, "tempC": at("temperature_2m"),
+            "precipProb": at("precipitation_probability"),
+            "windKmh": at("wind_speed_10m"), "source": "Open-Meteo公开天气"}
+
+def _distance_km(m):
+    a = _geocode((m.get("venueCity") or "") + (", " + m["venueCountry"] if m.get("venueCountry") else ""))
+    b = _geocode(m.get("awayLoc") or "")
+    if not a or not b:
+        return None
+    r = 6371.0
+    p1, p2 = math.radians(a[0]), math.radians(b[0])
+    dp, dl = math.radians(b[0]-a[0]), math.radians(b[1]-a[1])
+    h = math.sin(dp/2)**2 + math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
+    return round(2 * r * math.asin(math.sqrt(h)))
+
+def _density_counts():
+    today = now_bj().date().isoformat()
+    if _DENSITY_CACHE["day"] == today and _DENSITY_CACHE["counts"]:
+        return _DENSITY_CACHE["counts"]
+    counts = {}
+    def one(delta):
+        d = (now_bj().date() + timedelta(days=delta)).strftime("%Y%m%d")
+        try:
+            return parse_espn(_get_json(URL_ESPN.format(d=d), timeout=10))
+        except Exception:
+            return []
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=7) as ex:
+            for evs in ex.map(one, range(-14, 0)):
+                for ev in evs:
+                    for nm in (ev.get("homeEn"), ev.get("awayEn")):
+                        if nm:
+                            counts[nm] = counts.get(nm, 0) + 1
+    except Exception:
+        pass
+    if counts:
+        _DENSITY_CACHE.update(day=today, counts=counts)
+    return counts
+
+_POS = ("win", "victory", "boost", "return", "fit", "sign", "deal", "star", "hero", "triumph", "thrash")
+_NEG = ("injur", "out", "miss", "doubt", "suspend", "ban", "loss", "defeat", "crisis", "sack", "blow", "ruled")
+def _sentiment(text):
+    t = (text or "").lower()
+    return sum(w in t for w in _POS) - sum(w in t for w in _NEG)
+
+def _news_articles():
+    if time.time() - _NEWS_CACHE["ts"] < 1800 and _NEWS_CACHE["articles"]:
+        return _NEWS_CACHE["articles"]
+    try:
+        d = _get_json("https://site.api.espn.com/apis/site/v2/sports/soccer/all/news?limit=50")
+        arts = [{"headline": a.get("headline") or "", "desc": a.get("description") or ""}
+                for a in d.get("articles", []) or []]
+    except Exception:
+        arts = []
+    if arts:
+        _NEWS_CACHE.update(ts=time.time(), articles=arts)
+    return _NEWS_CACHE["articles"]
+
+def _summary_signal(espn_id):
+    hit = _SUM_CACHE.get(str(espn_id))
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    out = {"lineupHome": None, "lineupAway": None, "injHome": None,
+           "injAway": None, "referee": None, "injNamesHome": [],
+           "injNamesAway": [], "formationHome": None, "formationAway": None, "starterNamesHome": [], "starterNamesAway": []}
+    try:
+        d = _get_json("https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event=%s" % espn_id)
+        for r in d.get("rosters", []) or []:
+            roster = r.get("roster") or []
+            starters = sum(1 for x in roster if x.get("starter"))
+            key = "lineupHome" if r.get("homeAway") == "home" else "lineupAway"
+            out[key] = starters or (len(roster) or None)
+            out["formationHome" if r.get("homeAway") == "home" else "formationAway"] = r.get("formation")
+            snames = []
+            for x in roster:
+                if x.get("starter"):
+                    ath = x.get("athlete") or {}
+                    nm = ath.get("displayName") or ath.get("shortName")
+                    pos = (x.get("position") or {}).get("abbreviation") or (ath.get("position") or {}).get("abbreviation")
+                    if nm:
+                        snames.append(str(nm) + ("/" + str(pos) if pos else ""))
+            out["starterNamesHome" if r.get("homeAway") == "home" else "starterNamesAway"] = snames[:11]
+        inj = d.get("injuries")
+        if isinstance(inj, list) and inj:
+            for side in inj:
+                items = side.get("injuries") or []
+                out["injHome" if side.get("homeAway") == "home" else "injAway"] = len(items)
+                names = []
+                for it in items[:6]:
+                    ath = it.get("athlete") or {}
+                    nm = ath.get("displayName") or ath.get("shortName")
+                    st = (it.get("status") or {}).get("type") or it.get("status")
+                    if nm:
+                        names.append(str(nm) + ("/" + str(st) if st else ""))
+                out["injNamesHome" if side.get("homeAway") == "home" else "injNamesAway"] = names
+        officials = ((d.get("gameInfo") or {}).get("officials") or [])
+        names = [o.get("displayName") or (o.get("official") or {}).get("displayName")
+                 for o in officials if isinstance(o, dict)]
+        names = [n for n in names if n]
+        out["referee"] = names[0] if names else None
+    except Exception:
+        pass
+    _SUM_CACHE[str(espn_id)] = (time.time(), out)
+    return out
+
+_CUP_LEAGUE = {"法国杯": "fra.1", "国王杯": "esp.1", "意大利杯": "ita.1",
+               "德国杯": "ger.1", "英联杯": "eng.1", "足总杯": "eng.1",
+               "荷兰杯": "ned.1", "葡萄牙杯": "por.1", "苏格兰杯": "sco.1",
+               "德乙": "ger.2", "荷乙": "ned.2", "英冠": "eng.2",
+               "美职足": "usa.1", "美职联": "usa.1", "法乙": "fra.2",
+               "西乙": "esp.2", "意乙": "ita.2", "澳超": "aus.1",
+               "日职": "jpn.1", "韩职": "kor.1", "葡超": "por.1",
+               "比甲": "bel.1", "土超": "tur.1", "苏超": "sco.1"}
+
+def _standings(code):
+    hit = _STAND_CACHE.get(code)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    out = {}
+    try:
+        d = _get_json("https://site.api.espn.com/apis/v2/sports/soccer/%s/standings" % code)
+        for child in d.get("children") or []:
+            for e in ((child.get("standings") or {}).get("entries") or []):
+                team = e.get("team") or {}
+                stats = {x.get("name"): x.get("value") for x in e.get("stats") or []}
+                rec = None
+                if stats.get("wins") is not None:
+                    rec = "%d-%d-%d" % (stats.get("wins") or 0, stats.get("ties") or 0, stats.get("losses") or 0)
+                rank = stats.get("rank")
+                for nm in (team.get("displayName"), team.get("name"), team.get("location")):
+                    if nm:
+                        out[str(nm).lower()] = (int(rank) if rank else None, rec)
+    except Exception:
+        pass
+    _STAND_CACHE[code] = (time.time(), out)
+    return out
+
+def fill_cup_standings(matches):
+    """杯赛无联赛排名时，按所属联赛积分榜补排名/赛季战绩（后台+面板近况）。"""
+    for m in matches:
+        code = _CUP_LEAGUE.get(m.get("league") or "")
+        if not code:
+            continue
+        table = _standings(code)
+        if not table:
+            continue
+        for side in ("home", "away"):
+            if m.get(side + "Rank") and m.get(side + "Record"):
+                continue
+            _zh2en = {"纽伦堡": "nurnberg", "奥斯纳": "osnabruck", "格拉夫": "de graafschap",
+                      "赫拉克勒": "heracles almelo", "西布罗姆": "west bromwich albion",
+                      "谢菲联": "sheffield united", "温哥华": "vancouver whitecaps",
+                      "新英格兰": "new england revolution"}
+            nm = str(m.get(side + "En") or _zh2en.get(m.get(side) or "") or "").lower()
+            hit = table.get(nm)
+            if not hit:
+                for k, v in table.items():
+                    if nm and (nm in k or k in nm):
+                        hit = v
+                        break
+            if hit:
+                if not m.get(side + "Rank"):
+                    m[side + "Rank"] = hit[0]
+                if not m.get(side + "Record"):
+                    m[side + "Record"] = hit[1]
+
+
+_COMBO_STATS = None
+def _tongjiang_combo(m):
+    """同奖派影子特征：让球赔率组合在3898场历史中的赛果分布，后台记录不展示。"""
+    global _COMBO_STATS
+    if _COMBO_STATS is None:
+        try:
+            with open(os.path.join(DATA_DIR, "combo_stats.json"), encoding="utf-8") as f:
+                _COMBO_STATS = json.load(f)
+        except Exception:
+            _COMBO_STATS = {}
+    ho = m.get("handicapOdds") or {}
+    try:
+        key = "%d+%d" % (round(float(ho["home"]) * 100), round(float(ho["away"]) * 100))
+    except Exception:
+        return None
+    st = _COMBO_STATS.get(key)
+    return {"combo": key, "history": st, "note": "同奖组合历史分布，影子验证中"} if st else {"combo": key, "history": None}
+
+
+def attach_signals(matches):
+    """给每场附加公开信号（影子特征）与中文简述；失败不拖垮面板。"""
+    _GEO_BUDGET["n"] = 0
+    try:
+        density = _density_counts()
+    except Exception:
+        density = {}
+    try:
+        articles = _news_articles()
+    except Exception:
+        articles = []
+    # 详细摘要（首发/伤停/裁判）：竞彩全抓 + 参考盘最近8场，缓存30分钟
+    detail_ids = set()
+    pre = sorted([m for m in matches if m.get("espnId") and m.get("state") == "pre"],
+                 key=lambda m: m.get("kickoff") or "")
+    for m in pre:
+        if m.get("isJc") or len(detail_ids) < 8:
+            detail_ids.add(str(m["espnId"]))
+    cov = {"oddsMove": 0, "density": 0, "weather": 0, "distance": 0,
+           "lineup": 0, "injury": 0, "referee": 0, "news": 0, "total": len(matches)}
+    for m in matches:
+        try:
+            probs = m.get("probs") or {}
+            first = FIRST_PROBS.get(m.get("id")) or _SIGNAL_FIRST.get(m.get("id"))
+            if m.get("id") and len(probs) == 3 and m["id"] not in _SIGNAL_FIRST:
+                _SIGNAL_FIRST[m["id"]] = probs
+            move = None
+            if first and len(probs) == 3 and len(first) == 3:
+                move = {k: round((probs[k] - first[k]) * 100, 2)
+                        for k in ("home", "draw", "away")}
+                if any(abs(v) >= 0.05 for v in move.values()):
+                    cov["oddsMove"] += 1
+            dens = None
+            if density and (m.get("homeEn") in density or m.get("awayEn") in density):
+                dens = {"home14d": density.get(m.get("homeEn"), 0),
+                        "away14d": density.get(m.get("awayEn"), 0),
+                        "source": "ESPN近14天赛程"}
+                cov["density"] += 1
+            wx = _weather(m.get("venueCity"), m.get("venueCountry"), m.get("kickoff"))
+            if wx:
+                cov["weather"] += 1
+            dist = _distance_km(m) if m.get("venueCity") and m.get("awayLoc") else None
+            if dist is not None:
+                cov["distance"] += 1
+            summ = _summary_signal(m["espnId"]) if str(m.get("espnId")) in detail_ids else {}
+            if summ.get("lineupHome") or summ.get("lineupAway"):
+                cov["lineup"] += 1
+            if summ.get("injHome") is not None or summ.get("injAway") is not None:
+                cov["injury"] += 1
+            if summ.get("referee"):
+                cov["referee"] += 1
+            news = None
+            keys = [x for x in (m.get("homeEn"), m.get("awayEn")) if x]
+            hits = [a for a in articles if any(k.lower() in (a["headline"] + a["desc"]).lower() for k in keys)]
+            if hits:
+                score = sum(_sentiment(a["headline"] + " " + a["desc"]) for a in hits)
+                news = {"count": len(hits), "sentiment": score,
+                        "headlines": [a["headline"] for a in hits[:3]],
+                        "source": "ESPN公开新闻标题粗分"}
+                cov["news"] += 1
+            sig = {"oddsMovePp": move, "density": dens, "weather": wx,
+                   "awayDistanceKmEst": dist,
+                   "lineupHome": summ.get("lineupHome"), "lineupAway": summ.get("lineupAway"),
+                   "injHome": summ.get("injHome"), "injAway": summ.get("injAway"),
+                   "injNamesHome": summ.get("injNamesHome"), "injNamesAway": summ.get("injNamesAway"),
+                   "formationHome": summ.get("formationHome"), "formationAway": summ.get("formationAway"),
+                   "starterNamesHome": summ.get("starterNamesHome"), "starterNamesAway": summ.get("starterNamesAway"),
+                   "playerMobility": {"homeStarters": len(summ.get("starterNamesHome") or []),
+                                      "awayStarters": len(summ.get("starterNamesAway") or []),
+                                      "homeInjured": summ.get("injHome"), "awayInjured": summ.get("injAway"),
+                                      "note": "球员流动后台特征：首发名单/伤停/阵型，不在面板展示"},
+                   "tongjiangCombo": _tongjiang_combo(m),
+                   "referee": summ.get("referee"), "news": news}
+            m["signals"] = sig
+            parts = []
+            if move and any(abs(v) >= 0.5 for v in move.values()):
+                k = max(move, key=lambda x: abs(move[x]))
+                parts.append("赔率异动%s%+.1f个百分点" % (PICK_LABEL[k], move[k]))
+            if dens:
+                parts.append("近14天主%d场客%d场" % (dens["home14d"], dens["away14d"]))
+            if wx and wx.get("tempC") is not None:
+                parts.append("天气约%.0f℃降水%s%%" % (wx["tempC"], wx.get("precipProb") if wx.get("precipProb") is not None else "暂无"))
+            if dist is not None and dist >= 300:
+                parts.append("客场距离约%d公里（估算）" % dist)
+            if summ.get("lineupHome") or summ.get("lineupAway"):
+                parts.append("首发已公布")
+            if summ.get("injHome") is not None or summ.get("injAway") is not None:
+                parts.append("伤停主%s客%s" % (summ.get("injHome"), summ.get("injAway")))
+            if news:
+                parts.append("公开新闻舆情%s" % ("偏正面" if news["sentiment"] > 0 else "偏负面" if news["sentiment"] < 0 else "中性"))
+            # 可验证动机信号：基于排名/战绩形势判断，不采纳不可验证传闻
+            def _mot(rank, record):
+                try:
+                    w, d_, l = [int(x) for x in str(record).split("-")[:3]]
+                    games = w + d_ + l
+                    ppg = (3 * w + d_) / games if games else 0
+                except Exception:
+                    games, ppg = 0, 0
+                # 因果层：排名本身就是可验证形势，战绩缺失时不丢弃。
+                # 赛季越深，保级/争冠的因果权重越大；早期只给小权重防过拟合。
+                phase = 1.0 if games >= 24 else 0.75 if games >= 12 else 0.45
+                if rank and rank <= 2:
+                    return "争冠形势", 0.65 * phase, games
+                if rank and rank >= 16:
+                    return "保级压力（不赢可能降级）", 0.7 * phase, games
+                if rank and rank <= 6:
+                    return "欧战/升级资格竞争", 0.45 * phase, games
+                if games < 8:
+                    return None, 0.0, games
+                if rank and 8 <= rank <= 14 and games >= 28:
+                    return "中游无欲无求倾向", -0.6, games
+                if ppg >= 2.0 and games >= 12:
+                    return "争冠/欧战强势（战绩估算）", 0.4, games
+                if ppg <= 0.8 and games >= 12:
+                    return "保级压力（战绩估算）", 0.5, games
+                if 1.1 <= ppg <= 1.5 and games >= 28:
+                    return "中游无欲无求倾向（战绩估算）", -0.5, games
+                return None, 0.0, games
+            mot_h, score_h, games_h = _mot(m.get("homeRank"), m.get("homeRecord"))
+            mot_a, score_a, games_a = _mot(m.get("awayRank"), m.get("awayRecord"))
+            draw_adj = 0.0
+            both_low = mot_h and mot_a and "保级" in mot_h and "保级" in mot_a
+            both_high = mot_h and mot_a and ("争冠" in mot_h or "欧战" in mot_h) and ("争冠" in mot_a or "欧战" in mot_a)
+            if (both_low or both_high) and min(games_h, games_a) >= 18:
+                draw_adj = 2.2  # 打平都受益形势（权重上调，原1.5），平局概率上调展示
+            sig["motivation"] = {"home": mot_h, "away": mot_a,
+                                 "drawAdjPp": draw_adj,
+                                 "basis": "积分榜排名/赛季战绩可验证形势"}
+            if mot_h or mot_a:
+                cov["motivation"] = cov.get("motivation", 0) + 1
+                parts.append("动机：主%s/客%s" % (mot_h or "中性", mot_a or "中性"))
+            if draw_adj:
+                parts.insert(0, "平局信号修正+%.1f个百分点（打平都受益形势）" % draw_adj)
+            # 信号辅助修正（仅展示，不改评级/账本）：正=利好主队
+            # 2026-12-16 用户要求公开信号权重适度上调：整体约1.5倍分层放大，
+            # 动机/赔率异动/首发伤停为重点（约1.8-2倍），赛程密度/距离中等，
+            # 新闻舆情轻（约1.2倍），天气只展示不计分；单场总修正上限4.5个百分点防过拟合。
+            adj = (score_h - score_a) * 1.8
+            causal = []
+            if mot_h or mot_a:
+                causal.append("战意主%s/客%s" % (mot_h or "中性", mot_a or "中性"))
+            # 近5场状态：实力因果的一部分，但赔率已部分定价，只给小权重。
+            def _form_pts(form):
+                return sum({"W": 3, "D": 1}.get(c, 0) for c in str(form or "")[:5])
+            fh, fa = _form_pts(m.get("homeForm")), _form_pts(m.get("awayForm"))
+            if m.get("homeForm") and m.get("awayForm") and fh != fa:
+                adj += max(-1.2, min(1.2, (fh - fa) * 0.15))
+                causal.append("近5场积分主%d客%d" % (fh, fa))
+            # 杯赛单场淘汰：强队轮换、弱队死守反击，爆冷与平局因果权重上调；
+            # 只压热门方向，不凭传闻断言演戏/假赛。
+            league_name = str(m.get("league") or "")
+            cup_risk = 0.0
+            if "杯" in league_name and len(probs) == 3:
+                fav = max(probs, key=probs.get)
+                if probs[fav] >= 0.55:
+                    cup_risk = min(1.6, (probs[fav] - 0.5) * 4)
+                    adj += -cup_risk if fav == "home" else cup_risk if fav == "away" else 0
+                    draw_adj += 0.8
+                    causal.append("杯赛爆冷风险")
+            sig["causalFactors"] = causal
+            sig["cupRiskPp"] = round(cup_risk, 2)
+            if dens:
+                adj += max(-2.2, min(2.2, (dens["away14d"] - dens["home14d"]) * 0.6))
+            if news:
+                adj += max(-1.2, min(1.2, news["sentiment"] * 0.36))
+            if dist is not None and dist >= 1000:
+                adj += 0.75
+            if summ.get("injHome") is not None and summ.get("injAway") is not None:
+                adj += max(-1.8, min(1.8, (summ["injAway"] - summ["injHome"]) * 0.55))
+            # 球员流动：首发完整度差小幅修正（名单已公布一方信息更确定）。
+            _hs = len(summ.get("starterNamesHome") or [])
+            _as = len(summ.get("starterNamesAway") or [])
+            if _hs or _as:
+                causal.append("球员流动首发主%d客%d（仅记录不修正）" % (_hs, _as))
+            # 赔率异动已在天机模型move特征里计入，信号修正不再重复加码（2026-12-18校准过冲修复）。
+            if move:
+                causal.append("赔率异动已计入模型不重复修正")
+            adj = round(max(-4.5, min(4.5, adj)), 2)
+            draw_adj = round(max(0.0, min(draw_adj, 4.5 - abs(adj))), 2)  # 平局修正纳入同一4.5pp预算
+            m["signalAdjPp"] = adj
+            sig["signalAdjPp"] = adj
+            sig["motivation"]["drawAdjPp"] = round(draw_adj, 2)
+            # 因果修正真正进入天机概率（此前只展示文字），再重算价值差。
+            if m.get("modelProbs"):
+                m["modelProbsRaw"] = dict(m["modelProbs"])  # 纯模型概率留档，信号修正只进综合层
+            if m.get("modelProbs") and (adj or draw_adj):
+                mp = dict(m["modelProbs"])
+                mp["home"] = max(0.01, mp["home"] + adj / 100)
+                mp["away"] = max(0.01, mp["away"] - adj / 100)
+                mp["draw"] = max(0.01, mp["draw"] + draw_adj / 100)
+                tot = sum(mp.values())
+                m["modelProbs"] = {k: round(v / tot, 4) for k, v in mp.items()}
+                odds = m.get("odds") or {}
+                if all(odds.get(k) for k in mp):
+                    m["modelEdge"] = {k: round(m["modelProbs"][k] * odds[k] - 1, 4)
+                                      for k in mp}
+                    best = max(mp, key=lambda k: m["modelEdge"][k])
+                    m["modelBestEdge"] = {"key": best, "label": PICK_LABEL[best],
+                                          "edge": m["modelEdge"][best]}
+                    be = m["modelEdge"][best]
+                    kind = "candidate" if be > -0.02 else "none" if be < -0.08 else "weak"
+                    text = ("价值候选：%s 赔率%.2f 价值差%+.1f%%" % (PICK_LABEL[best], odds[best], be * 100)
+                            if kind == "candidate" else
+                            "无价值·观望（最高价值差%+.1f%%）" % (be * 100) if kind == "none" else
+                            "价值不足·谨慎（最高价值差%+.1f%%）" % (be * 100))
+                    m["valueTip"] = {"kind": kind, "key": best,
+                                     "label": PICK_LABEL[best], "odds": odds[best],
+                                     "edge": be, "text": text}
+            # 让球价值：比分盘去水概率推导让球结果，叠加因果修正一半权重。
+            try:
+                hc = m.get("handicap") or 0
+                hodd = m.get("handicapOdds") or {}
+                sopts = m.get("scoreOptions") or []
+                if hc and sopts and all(hodd.get(k) for k in ("home", "draw", "away")):
+                    hp = {"home": 0.0, "draw": 0.0, "away": 0.0}
+                    for o in sopts:
+                        try:
+                            hg, ag = [int(x) for x in str(o["label"]).split(":")]
+                        except Exception:
+                            _lab = str(o.get("label") or "")
+                            _k = ("away" if hc < 0 else "home") if "平" in _lab else "home" if "胜" in _lab else "away" if "负" in _lab else None
+                            if _k:
+                                hp[_k] += o.get("prob") or 0
+                            continue
+                        d = hg + hc - ag
+                        hp["home" if d > 0 else "draw" if d == 0 else "away"] += o.get("prob") or 0
+                    hp["home"] = max(0.01, hp["home"] + adj / 200)
+                    hp["away"] = max(0.01, hp["away"] - adj / 200)
+                    tot = sum(hp.values()) or 1
+                    hp = {k: v / tot for k, v in hp.items()}
+                    hedge = {k: hp[k] * hodd[k] - 1 for k in hp}
+                    hbest = max(hp, key=lambda k: hedge[k])
+                    m["rqValueTip"] = {"key": hbest, "label": PICK_LABEL[hbest],
+                                       "odds": hodd[hbest], "edge": round(hedge[hbest], 4),
+                                       "text": "让球价值：%s 赔率%.2f 价值差%+.1f%%" % (PICK_LABEL[hbest], hodd[hbest], hedge[hbest] * 100)}
+            except Exception:
+                pass
+            # 综合推荐：因果修正后的方向；与赔率主推分歧时明确标出。
+            if m.get("modelProbs"):
+                comp = max(m["modelProbs"], key=m["modelProbs"].get)
+                m["compositePick"] = comp
+                m["compositeLabel"] = PICK_LABEL[comp]
+                against = (adj < -1.5 and m.get("pick") == "home") or \
+                          (adj > 1.5 and m.get("pick") == "away") or cup_risk >= 1.0
+                m["causalRisk"] = bool(against)
+                # 因果层并行记录（四家评审共识）：未回测前不改星级/评级，只记风险标记
+                pass
+                m["causalText"] = "因果综合：%s%s" % (
+                    "、".join(causal) if causal else "实力与赔率为主",
+                    "；综合方向%s" % PICK_LABEL[comp] +
+                    ("（与主推分歧，仅记录）" if comp != m.get("pick") or against else ""))
+            if abs(adj) >= 0.3:
+                parts.insert(0, "信号修正%s%+.1f个百分点" % ("主胜" if adj > 0 else "客胜", adj))
+            m["signalText"] = " · ".join(parts[:4])
+        except Exception:
+            m.setdefault("signals", {})
+            m.setdefault("signalText", "")
+    return cov
+
+def append_signals(data):
+    """公开信号影子记录：每场一行，含赛果字段供积累后回测增益。"""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        if os.path.exists(SIGNAL_FILE) and os.path.getsize(SIGNAL_FILE) > SNAPSHOT_MAX_BYTES:
+            os.replace(SIGNAL_FILE, SIGNAL_FILE + "." + now_bj().strftime("%Y%m%d%H%M%S"))
+        rows = []
+        for m in data.get("matches", []):
+            rows.append({
+                "fetchedAt": data.get("fetchedAt"), "fetchedTs": data.get("fetchedTs"),
+                "id": m.get("id"), "isJc": m.get("isJc"), "jcCode": m.get("jcCode"),
+                "league": m.get("league"), "home": m.get("home"), "away": m.get("away"),
+                "kickoff": m.get("kickoff"), "probs": m.get("probs"),
+                "modelProbs": m.get("modelProbs"),
+                "modelProbsRaw": m.get("modelProbsRaw"), "pick": m.get("pick"),
+                "rating": m.get("rating"), "signals": m.get("signals"),
+                "state": m.get("state"), "homeScore": m.get("homeScore"),
+                "awayScore": m.get("awayScore")})
+        if rows:
+            with open(SIGNAL_FILE, "a", encoding="utf-8") as f:
+                for row in rows:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return len(rows)
+    except Exception:
+        return 0
+
+
+def enrich(m, espn=None):
+    """给一场比赛补齐概率/评级/讲解等展示字段。m 就地修改并返回。"""
+    odds = {k: v for k, v in (m.get("odds") or {}).items() if v}
+    probs, payout = devig(odds)
+    m["probs"] = {k: round(v, 4) for k, v in probs.items()}
+    m["payoutRate"] = payout
+
+    ref_probs, _ = devig({k: v for k, v in (m.get("refOdds") or {}).items()
+                          if v}) if m.get("refOdds") else ({}, None)
+    m["refProbs"] = {k: round(v, 4) for k, v in ref_probs.items()}
+
+    pick = max(probs, key=probs.get) if probs else None
+    ref_pick = max(ref_probs, key=ref_probs.get) if ref_probs else None
+    m["pick"] = pick
+    m["pickLabel"] = PICK_LABEL.get(pick, "")
+    m["sourceAgree"] = (None if not (pick and ref_pick)
+                        else pick == ref_pick)
+    disagree = m["sourceAgree"] is False
+    p_pick = probs.get(pick, 0) if pick else 0
+    m["rating"] = rating_of(p_pick, disagree) if pick else "观望"
+    m["confidence"] = stars_of(p_pick, disagree) if pick else 1
+    rest = sorted((k for k in probs if k != pick),
+                  key=lambda k: -probs[k])
+    m["cover"] = rest[0] if rest else None
+    m["coverLabel"] = ("防" + PICK_LABEL[rest[0]][0]) if rest else ""
+
+    # 让球概率（供串关理论命中率）
+    h_probs, _ = devig({k: v for k, v in
+                        (m.get("handicapOdds") or {}).items() if v})
+    m["handicapProbs"] = {k: round(v, 4) for k, v in h_probs.items()}
+
+    # 总进球：优先竞彩总进球 SP，其次 ESPN 大小盘
+    m["expGoals"] = None
+    m["goalsLean"] = ""
+    goal_odds = m.get("goalOdds") or {}
+    if len(goal_odds) >= 4:
+        gp, _ = devig({k: v for k, v in goal_odds.items() if v})
+        exp = sum((7.5 if k == "7" else int(k)) * p for k, p in gp.items()
+                  if k.isdigit())
+        over25 = sum(p for k, p in gp.items() if k.isdigit() and int(k) >= 3)
+        m["expGoals"] = round(exp, 2)
+        side = "大2.5球" if over25 >= 0.5 else "小2.5球"
+        m["goalsLean"] = "%s倾向（约%d%%）" % (
+            side, round(max(over25, 1 - over25) * 100))
+    elif m.get("overUnder") and m.get("overOdds") and m.get("underOdds"):
+        op, _ = devig({"over": m["overOdds"], "under": m["underOdds"]})
+        if op:
+            side = "大" if op["over"] >= 0.5 else "小"
+            m["goalsLean"] = "%s%s球倾向（约%d%%）" % (
+                side, m["overUnder"],
+                round(max(op["over"], op["under"]) * 100))
+    if m["expGoals"] and probs:
+        share = min(0.75, max(0.25, 0.5 + (probs.get("home", 0)
+                                           - probs.get("away", 0)) * 0.35))
+        m["expHomeGoals"] = round(m["expGoals"] * share, 2)
+        m["expAwayGoals"] = round(m["expGoals"] * (1 - share), 2)
+    else:
+        m["expHomeGoals"] = m["expAwayGoals"] = None
+
+    # 比分盘
+    score_odds = m.get("scoreOdds") or {}
+    sp_probs, sp_payout = devig(score_odds)
+    opts = [{"label": k, "odds": v, "prob": round(sp_probs.get(k, 0), 4),
+             "group": score_group(k)}
+            for k, v in score_odds.items() if v]
+    opts.sort(key=lambda x: -x["prob"])
+    m["scoreOptions"] = opts
+    m["scoreTop3"] = opts[:3]
+    m["scorePayoutRate"] = sp_payout
+
+    # 参考比分预测（仅参考盘）：泊松模型估算，不可出票
+    m["scorePred"] = []
+    if not m.get("isJc") and probs:
+        total = m["expGoals"] or 2.6
+        share = min(0.75, max(0.25, 0.5 + (probs.get("home", 0)
+                                           - probs.get("away", 0)) * 0.35))
+        lam_h, lam_a = total * share, total * (1 - share)
+
+        def pois(lam, k):
+            p = math.exp(-lam)
+            for i in range(1, k + 1):
+                p *= lam / i
+            return p
+
+        cand = [("%d:%d" % (h, a), pois(lam_h, h) * pois(lam_a, a))
+                for h in range(6) for a in range(6)]
+        cand.sort(key=lambda x: -x[1])
+        m["scorePred"] = [{"label": k, "prob": round(p, 4)}
+                          for k, p in cand[:5]]
+
+    shadow_probs(m)
+    m["explain"] = build_explain(m, espn)
+    return m
+
+
+def build_explain(m, espn):
+    """规则化中文讲解：只依据页面双源数据，不冒充 AI 实时生成。"""
+    lines = []
+    probs = m.get("probs") or {}
+    pick = m.get("pick")
+    if pick and probs:
+        team = {"home": m["home"], "away": m["away"],
+                "draw": "平局"}[pick]
+        src = "竞彩赔率" if m.get("isJc") else "参考盘"
+        lines.append("%s去水后%s概率约%d%%，是本场最被看好的一方%s。"
+                     % (src, team, round(probs[pick] * 100),
+                        "（返还率约%d%%）" % round(m["payoutRate"] * 100)
+                        if m.get("payoutRate") else ""))
+    if m.get("sourceAgree") is True:
+        lines.append("双源验证：竞彩赔率与参考盘方向一致，"
+                     "都看好%s。" % m["pickLabel"])
+    elif m.get("sourceAgree") is False:
+        lines.append("注意：竞彩赔率与参考盘方向不一致，存在分歧，"
+                     "评级和信心已下调，这场更适合观望或轻仓防范。")
+    elif m.get("isJc"):
+        lines.append("本场未匹配到参考盘，只有竞彩赔率单一来源，"
+                     "判断时留一分余地。")
+    for side, name in (("home", m["home"]), ("away", m["away"])):
+        form = m.get(side + "Form") or ""
+        record = m.get(side + "Record") or ""
+        rank = m.get(side + "Rank")
+        bits = []
+        if rank:
+            bits.append("联赛第%d" % rank)
+        if form:
+            bits.append("近5场%s" % form)
+        if record:
+            bits.append("赛季%s" % record)
+        if bits:
+            lines.append("%s：%s。" % (name, "，".join(bits)))
+    if m.get("cover"):
+        lines.append("防范方向：%s（概率约%d%%），串关时可考虑防一手。"
+                     % (PICK_LABEL[m["cover"]],
+                        round(probs.get(m["cover"], 0) * 100)))
+    if m.get("goalsLean"):
+        extra = ("，模型预期总进球约%.1f个" % m["expGoals"]
+                 if m.get("expGoals") else "")
+        lines.append("进球面：%s%s。" % (m["goalsLean"], extra))
+    if m.get("scoreTop3"):
+        top = "、".join("%s（SP %.2f，约%d%%）"
+                        % (s["label"], s["odds"], round(s["prob"] * 100))
+                        for s in m["scoreTop3"])
+        lines.append("比分参考前三：%s。比分玩法命中率低，只宜小注娱乐。"
+                     % top)
+    if m.get("rating") == "观望":
+        lines.append("综合评级为观望：把握不大，不建议硬凑串关。")
+    elif m.get("rating") == "谨慎":
+        lines.append("综合评级为谨慎：方向占优但优势有限，仓位宜轻。")
+    return lines
+
+
+def match_espn(jc, espn_events, used):
+    """按开球时间（±5分钟）+队名映射匹配 ESPN。匹配不上返回 None，不硬凑。"""
+    try:
+        kick = datetime.strptime(jc["matchDate"] + " " + jc["matchTime"],
+                                 "%Y-%m-%d %H:%M").replace(tzinfo=BJ)
+    except Exception:
+        return None
+    cands = [e for e in espn_events
+             if e["espnId"] not in used
+             and abs((e["kickoffBj"] - kick).total_seconds()) <= 300]
+    if not cands:
+        return None
+
+    def name_score(e):
+        s = 0
+        hk, ak = CN2EN.get(jc["home"]), CN2EN.get(jc["away"])
+        if hk and hk in e["homeEn"].lower():
+            s += 1
+        if ak and ak in e["awayEn"].lower():
+            s += 1
+        return s
+
+    scored = sorted(cands, key=lambda e: -name_score(e))
+    best = scored[0]
+    if name_score(best) >= 1:
+        if len(scored) > 1 and name_score(scored[1]) == name_score(best):
+            return None                     # 同分歧义，宁缺毋滥
+        return best
+    return best if len(cands) == 1 else None   # 时间唯一才接受无名匹配
+
+
+# ---------------------------------------------------------------- 战绩账本自动结算
+# 锁定规则不变：新场次仍由每日12:00任务锁定后写入 ledger.json（含 espnId/kickoff），
+# 本模块只负责赛果核对与结算：完场即结算，查不到挂待结算不猜，幂等防重复。
+LEDGER_SEED = [
+    {"saleDay": "2026-12-14", "code": "周一001", "league": "荷乙",
+     "match": "福伦丹 VS 埃因", "home": "福伦丹", "away": "埃因",
+     "pick": "主胜", "sp": 1.55, "confidence": 3, "group": "谨慎",
+     "score": "4-0", "result": "命中", "return": 155},
+    {"saleDay": "2026-12-14", "code": "周一002", "league": "意甲",
+     "match": "尤文图斯 VS 蒙扎", "home": "尤文图斯", "away": "蒙扎",
+     "pick": "主胜", "sp": 1.21, "confidence": 5, "group": "推荐",
+     "score": "1-2", "result": "未中", "return": 0},
+    {"saleDay": "2026-12-14", "code": "周一003", "league": "法乙",
+     "match": "索肖 VS 蒙彼利埃", "home": "索肖", "away": "蒙彼利埃",
+     "pick": "客胜", "sp": 1.67, "confidence": 3, "group": "谨慎",
+     "score": "0-0", "result": "未中", "return": 0},
+    {"saleDay": "2026-12-14", "code": "周一004", "league": "英超",
+     "match": "赫尔城 VS 热刺", "home": "赫尔城", "away": "热刺",
+     "pick": "客胜", "sp": 1.70, "confidence": 2, "group": "观望",
+     "score": "2-0", "result": "未中", "return": 0},
+    {"saleDay": "2026-12-14", "code": "周一005", "league": "西甲",
+     "match": "西班牙人 VS 塞尔塔", "home": "西班牙人", "away": "塞尔塔",
+     "pick": "主胜", "sp": 2.37, "confidence": 1, "group": "观望",
+     "score": "1-1", "result": "未中", "return": 0},
+    {"saleDay": "2026-12-14", "code": "周一006", "league": "葡超",
+     "match": "本菲卡 VS 布拉加", "home": "本菲卡", "away": "布拉加",
+     "pick": "主胜", "sp": 1.28, "confidence": 4, "group": "推荐",
+     "score": "3-2", "result": "命中", "return": 128},
+]
+_LEDGER_LOCK = threading.Lock()
+
+
+def _save_ledger(entries):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = LEDGER_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(entries, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, LEDGER_FILE)
+
+
+def load_ledger():
+    try:
+        with open(LEDGER_FILE, encoding="utf-8") as fh:
+            entries = json.load(fh)
+        if isinstance(entries, list) and entries:
+            return entries
+    except Exception:
+        pass
+    entries = [dict(e) for e in LEDGER_SEED]
+    try:
+        _save_ledger(entries)
+    except Exception:
+        pass
+    return entries
+
+
+def ledger_summary(entries):
+    def agg(rows):
+        done = [r for r in rows if r.get("result") in ("命中", "未中")]
+        hits = sum(1 for r in done if r["result"] == "命中")
+        stake = 100 * len(done)
+        ret = sum(float(r.get("return") or 0) for r in done)
+        return {"total": len(rows), "settled": len(done), "hits": hits,
+                "hitRate": round(hits / len(done), 4) if done else None,
+                "stake": stake, "return": ret,
+                "roi": round(ret / stake - 1, 4) if stake else None,
+                "pending": len(rows) - len(done)}
+    return {"all": agg(entries),
+            "groups": {g: agg([r for r in entries if r.get("group") == g])
+                       for g in ("推荐", "谨慎", "观望")}}
+
+
+def _ledger_event(entry, espn_events):
+    """为待结算条目匹配 ESPN 赛果：espnId 优先，其次英文队名，
+    再次开球时间±5分钟+中文队名映射；歧义返回 None 不猜。"""
+    eid = entry.get("espnId")
+    if eid:
+        for ev in espn_events:
+            if str(ev.get("espnId")) == str(eid):
+                return ev
+    he, ae = entry.get("homeEn"), entry.get("awayEn")
+    if he and ae:
+        hits = [ev for ev in espn_events
+                if ev.get("homeEn") == he and ev.get("awayEn") == ae]
+        if len(hits) == 1:
+            return hits[0]
+    kick = entry.get("kickoff") or ""
+    try:
+        kt = datetime.strptime(kick, "%Y-%m-%d %H:%M").replace(tzinfo=BJ)
+    except Exception:
+        return None
+    cands = [ev for ev in espn_events
+             if abs((ev["kickoffBj"] - kt).total_seconds()) <= 300]
+
+    def name_score(ev):
+        s = 0
+        hk, ak = CN2EN.get(entry.get("home") or ""), CN2EN.get(entry.get("away") or "")
+        if hk and hk in (ev.get("homeEn") or "").lower():
+            s += 1
+        if ak and ak in (ev.get("awayEn") or "").lower():
+            s += 1
+        return s
+
+    scored = sorted(cands, key=lambda ev: -name_score(ev))
+    if scored and name_score(scored[0]) >= 1:
+        if len(scored) > 1 and name_score(scored[1]) == name_score(scored[0]):
+            return None
+        return scored[0]
+    return scored[0] if len(scored) == 1 else None
+
+
+def settle_ledger(espn_events):
+    """刷新时自动结算：只动待结算条目（幂等），完场才结算，
+    延期/取消记作废，比分查不到挂待结算。失败不拖垮面板。"""
+    with _LEDGER_LOCK:
+        entries = load_ledger()
+        changed = False
+        for entry in entries:
+            if entry.get("result") in ("命中", "未中", "作废"):
+                continue
+            ev = _ledger_event(entry, espn_events or [])
+            if not ev or ev.get("state") != "post":
+                continue
+            detail = (ev.get("statusDetail") or "").lower()
+            if any(k in detail for k in ("cancel", "postpon", "abandon")):
+                entry.update({"score": "—", "result": "作废", "return": None,
+                              "settledAt": now_bj().strftime("%Y-%m-%d %H:%M:%S")})
+                changed = True
+                continue
+            try:
+                hs, as_ = int(ev["homeScore"]), int(ev["awayScore"])
+            except Exception:
+                continue
+            outcome = "主胜" if hs > as_ else "客胜" if hs < as_ else "平局"
+            hit = entry.get("pick") == outcome
+            entry.update({
+                "espnId": ev.get("espnId"),
+                "score": "%d-%d" % (hs, as_),
+                "result": "命中" if hit else "未中",
+                "return": round(100 * float(entry.get("sp") or 0), 2) if hit else 0,
+                "settledAt": now_bj().strftime("%Y-%m-%d %H:%M:%S")})
+            changed = True
+        if changed:
+            try:
+                _save_ledger(entries)
+            except Exception:
+                pass
+        return entries
+
+
+
+def build_panel():
+    """抓取双源并组装面板数据。任一源失败都尽量降级，全部失败抛异常。"""
+    errors = []
+    jc_matches = {}
+    try:
+        jc_matches = parse_500(fetch_text_gbk(URL_500_MAIN))
+        if not jc_matches:
+            errors.append("500竞彩主页未解析到场次（可能被拦截或页面改版）")
+    except Exception as exc:
+        errors.append("500竞彩主页抓取失败: %s" % exc)
+    if jc_matches:
+        for url, label in ((URL_500_BF, "比分"), (URL_500_JQS, "总进球"),
+                           (URL_500_BQC, "半全场")):
+            try:
+                extra = parse_500(fetch_text_gbk(url))
+                for fid, em in extra.items():
+                    if fid in jc_matches:
+                        for key in ("scoreOdds", "goalOdds", "halfOdds"):
+                            if em.get(key):
+                                jc_matches[fid][key] = em[key]
+            except Exception as exc:
+                errors.append("500%s页抓取失败: %s" % (label, exc))
+
+    espn_events, espn_errors = fetch_espn()
+    errors.extend(espn_errors)
+
+    if not jc_matches and not espn_events:
+        raise RuntimeError("双源均抓取失败: " + "; ".join(errors))
+
+    today = now_bj().date()
+    tomorrow = today + timedelta(days=1)
+    used, matches = set(), []
+
+    for jc in jc_matches.values():
+        # 对齐体彩销售安排：全部在售销售日都展示（周末常提前多日开售），
+        # 只剔除已停售的旧销售日场次
+        try:
+            pdate = datetime.strptime(jc["processDate"], "%Y-%m-%d").date()
+        except Exception:
+            pdate = today
+        try:
+            buy_end = datetime.strptime(jc["buyEndTime"],
+                                        "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            buy_end = None
+        if pdate < today and not (buy_end and buy_end > now_bj().replace(tzinfo=None)):
+            continue
+        jc["dayKey"] = jc["processDate"]
+        jc["kickoff"] = "%s %s" % (jc["matchDate"], jc["matchTime"])
+        ev = match_espn(jc, espn_events, used)
+        if ev:
+            used.add(ev["espnId"])
+            jc.update({
+                "espnId": ev["espnId"],
+                "statusDetail": ev.get("statusDetail", ""),
+                "liveEvents": ev.get("liveEvents", []),
+                "liveStats": ev.get("liveStats", {}),
+                "homeEn": ev["homeEn"], "awayEn": ev["awayEn"],
+                "venueCity": ev.get("venueCity",""), "venueCountry": ev.get("venueCountry",""),
+                "homeLoc": ev.get("homeLoc",""), "awayLoc": ev.get("awayLoc",""),
+                "homeForm": ev["homeForm"], "awayForm": ev["awayForm"],
+                "homeRecord": ev["homeRecord"],
+                "awayRecord": ev["awayRecord"],
+                "refOdds": ev["refOdds"], "overUnder": ev["overUnder"],
+                "overOdds": ev["overOdds"], "underOdds": ev["underOdds"],
+                "state": ev["state"], "clock": ev["clock"],
+                "homeScore": ev["homeScore"], "awayScore": ev["awayScore"],
+            })
+        else:
+            jc.update({"espnId": None, "statusDetail": "",
+                       "liveEvents": [], "liveStats": {},
+                       "homeEn": "", "awayEn": "", "homeForm": "",
+                       "awayForm": "", "homeRecord": "", "awayRecord": "",
+                       "refOdds": None, "state": "pre", "clock": "",
+                       "homeScore": None, "awayScore": None})
+        matches.append(enrich(jc, ev))
+
+    # ESPN 参考场次（非竞彩在售，明确标注不能照此出票）
+    for ev in espn_events:
+        if ev["espnId"] in used:
+            continue
+        day = ev["kickoffBj"].date()
+        if not (today <= day <= today + timedelta(days=3)):
+            continue
+        if not any((ev["refOdds"] or {}).values()):
+            continue
+        m = {
+            "id": "ref-" + str(ev["espnId"]), "espnId": ev["espnId"],
+            "statusDetail": ev.get("statusDetail", ""),
+            "liveEvents": ev.get("liveEvents", []),
+            "liveStats": ev.get("liveStats", {}),
+            "isJc": False, "jcCode": "",
+            "league": ev["note"] or "参考场次",
+            "home": ev["homeEn"], "away": ev["awayEn"],
+            "homeEn": ev["homeEn"], "awayEn": ev["awayEn"],
+            "venueCity": ev.get("venueCity",""), "venueCountry": ev.get("venueCountry",""),
+            "homeLoc": ev.get("homeLoc",""), "awayLoc": ev.get("awayLoc",""),
+            "homeRank": None, "awayRank": None,
+            "dayKey": day.isoformat(),
+            "kickoff": ev["kickoffBj"].strftime("%Y-%m-%d %H:%M"),
+            "buyEndTime": "", "handicap": 0, "isActive": False,
+            "singleSpf": False, "singleBf": False,
+            "odds": ev["refOdds"], "handicapOdds": {}, "scoreOdds": {},
+            "goalOdds": {}, "halfOdds": {}, "refOdds": None,
+            "homeForm": ev["homeForm"], "awayForm": ev["awayForm"],
+            "homeRecord": ev["homeRecord"], "awayRecord": ev["awayRecord"],
+            "overUnder": ev["overUnder"], "overOdds": ev["overOdds"],
+            "underOdds": ev["underOdds"], "state": ev["state"],
+            "clock": ev["clock"], "homeScore": ev["homeScore"],
+            "awayScore": ev["awayScore"],
+        }
+        matches.append(enrich(m, ev))
+
+    try:
+        ledger_entries = settle_ledger(espn_events)
+    except Exception:
+        ledger_entries = load_ledger()
+    matches.sort(key=lambda m: (m["dayKey"], not m["isJc"],
+                                m.get("jcCode") or "", m["kickoff"]))
+    try:
+        fill_cup_standings(matches)
+        signal_coverage = attach_signals(matches)
+    except Exception:
+        signal_coverage = {}
+    # 今日主推票：同一销售日内锁定不随刷新乱跳。
+    # 规则：竞彩在售信心>=4星优先；竞彩无高信心才用参考盘高信心；
+    # 都不高时仍取竞彩。池内按信心、概率、开赛时间、编号确定性排序，
+    # 选定后写入 hero_pin.json 锁定，场次开赛/停售后才重选。
+    sale_days = sorted({m["dayKey"] for m in matches if m["isJc"]})
+    hero_day = sale_days[0] if sale_days else today.isoformat()
+    cands = [m for m in matches
+             if m["dayKey"] == hero_day and m.get("state") == "pre"]
+
+    def hero_key(m):
+        prob = (m.get("probs") or {}).get(m.get("pick")) or 0
+        return (-(m.get("confidence") or 0), -prob,
+                m.get("kickoff") or "", str(m.get("id")))
+
+    jc_c = sorted([m for m in cands if m["isJc"]], key=hero_key)
+    ref_c = sorted([m for m in cands if not m["isJc"]], key=hero_key)
+    if jc_c and (jc_c[0].get("confidence") or 0) >= 4:
+        pool = jc_c
+    elif ref_c and (ref_c[0].get("confidence") or 0) >= 4:
+        pool = ref_c
+    else:
+        pool = jc_c or ref_c
+    hero_id = None
+    pin_file = os.path.join(DATA_DIR, "hero_pin.json")
+    try:
+        with open(pin_file, encoding="utf-8") as fh:
+            pin = json.load(fh)
+        if pin.get("day") == hero_day and \
+                any(m["id"] == pin.get("id") for m in cands):
+            hero_id = pin["id"]
+    except Exception:
+        pass
+    if hero_id is None and pool:
+        hero_id = pool[0]["id"]
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(pin_file, "w", encoding="utf-8") as fh:
+                json.dump({"day": hero_day, "id": hero_id}, fh)
+        except Exception:
+            pass
+    value_cands = [m for m in matches if m["isJc"] and m.get("state") == "pre"
+                   and m.get("modelBestEdge")]
+    value_cands.sort(key=lambda m: -m["modelBestEdge"]["edge"])
+    value_board = [{
+        "id": m["id"], "jcCode": m.get("jcCode"), "home": m["home"],
+        "away": m["away"], "key": m["modelBestEdge"]["key"],
+        "label": m["modelBestEdge"]["label"],
+        "odds": (m.get("odds") or {}).get(m["modelBestEdge"]["key"]),
+        "edge": m["modelBestEdge"]["edge"],
+        "confidence": m.get("confidence") or 1,
+    } for m in value_cands[:3]]
+    return {
+        "valueBoard": value_board,
+        "heroId": hero_id, "heroDay": hero_day,
+        "fetchedAt": now_bj().strftime("%Y-%m-%d %H:%M:%S"),
+        "fetchedTs": time.time(),
+        "today": today.isoformat(), "tomorrow": tomorrow.isoformat(),
+        "saleDays": sorted({m["dayKey"] for m in matches if m["isJc"]}),
+        "days": sorted({m["dayKey"] for m in matches}),
+        "jcCount": sum(1 for m in matches if m["isJc"]),
+        "refCount": sum(1 for m in matches if not m["isJc"]),
+        "espnCount": len(espn_events),
+        "signalCoverage": signal_coverage,
+        "ledger": ledger_entries,
+        "ledgerSummary": ledger_summary(ledger_entries),
+        "errors": errors,
+        "matches": matches,
+    }
+
+
+# ---------------------------------------------------------------- 缓存与刷新
+class PanelStore:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.data = None
+        self.last_error = ""
+        self.last_attempt = 0
+        self.refreshing = False
+        self._last_snapshot_ts = None
+        _load_first_probs()
+        self._load_cache()
+
+    def _load_cache(self):
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                self.data = json.load(f)
+        except Exception:
+            self.data = None
+
+    def _save_cache(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = CACHE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False)
+            os.replace(tmp, CACHE_FILE)
+        except Exception:
+            pass
+
+    def age(self):
+        if not self.data:
+            return None
+        return time.time() - float(self.data.get("fetchedTs") or 0)
+
+    def refresh(self, wait=False):
+        with self.lock:
+            if self.refreshing:
+                thread = None
+            else:
+                self.refreshing = True
+                thread = threading.Thread(target=self._do_refresh,
+                                          daemon=True)
+                thread.start()
+        if wait and thread:
+            thread.join(timeout=60)
+        return thread
+
+    def _do_refresh(self):
+        try:
+            self.last_attempt = time.time()
+            data = build_panel()
+            with self.lock:
+                self.data = data
+                self.last_error = ""
+                snap = data.get("fetchedTs") != self._last_snapshot_ts
+                if snap:
+                    self._last_snapshot_ts = data.get("fetchedTs")
+            self._save_cache()
+            if snap:
+                append_snapshots(data)   # 数据采集，失败不影响面板
+                append_signals(data)     # 公开信号影子记录
+        except Exception as exc:
+            with self.lock:
+                self.last_error = str(exc)      # 保留旧缓存，不白屏
+        finally:
+            with self.lock:
+                self.refreshing = False
+
+    def snapshot(self):
+        age = self.age()
+        if age is None:
+            self.refresh()                      # 无缓存时等首次抓取完成
+            deadline = time.time() + 60
+            while self.data is None and time.time() < deadline:
+                with self.lock:
+                    busy = self.refreshing
+                if not busy:
+                    break
+                time.sleep(0.3)
+        elif age > STALE_SEC:
+            self.refresh()                      # 过期后台更新，先给旧数据
+        with self.lock:
+            data = dict(self.data) if self.data else {
+                "fetchedAt": "", "fetchedTs": 0, "matches": [],
+                "jcCount": 0, "refCount": 0, "espnCount": 0, "errors": [],
+                "today": now_bj().date().isoformat(),
+                "tomorrow": (now_bj().date()
+                             + timedelta(days=1)).isoformat(),
+            }
+            try:
+                _entries = load_ledger()
+                data["ledger"] = _entries
+                data["ledgerSummary"] = ledger_summary(_entries)
+            except Exception:
+                pass
+            # payload瘦身：参考场次裁剪前端不用字段，影子信号已落盘signals.jsonl
+            _ms=[]
+            for _m in data.get("matches",[]):
+                _m=dict(_m)
+                _m.pop("signals",None); _m.pop("modelEdge",None)
+                _m.pop("venueCity",None); _m.pop("venueCountry",None)
+                if not _m.get("isJc"):
+                    _m.pop("valueTip",None)
+                    if _m.get("scorePred"): _m["scorePred"]=_m["scorePred"][:3]
+                    if _m.get("explain"): _m["explain"]=_m["explain"][:2]
+                _ms.append({k:v for k,v in _m.items() if v not in (None,"",[],{}) or k in ("odds","probs")})
+            data["matches"]=_ms
+            data["panelVersion"] = "2026-12-18-oss1"
+            data["lastError"] = self.last_error
+            data["refreshing"] = self.refreshing
+            data["ageSec"] = int(self.age() or 0)
+            return data
+
+
+STORE = PanelStore()
+
+_LIVE_CACHE = {"ts": 0, "data": None}
+_LIVE_LEAGUE_CACHE = {"ts": 0, "events": []}
+_LIVE_LOCK = threading.Lock()
+
+
+_SHOTS_CACHE = {}
+def _fetch_shots(ev):
+    """ESPN summary commentary 含射门坐标(起点fieldPosition/落点fieldPosition2,进攻方向归一向右)。"""
+    eid = str(ev.get("espnId") or "")
+    now = time.time()
+    hit = _SHOTS_CACHE.get(eid)
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    shots = []
+    try:
+        d = _get_json("https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event=%s" % eid)
+        comps = ((d.get("header") or {}).get("competitions") or [{}])[0].get("competitors") or []
+        home_name = next((c["team"].get("displayName") or "" for c in comps if c.get("homeAway") == "home"), "")
+        for cm in d.get("commentary") or []:
+            pl = cm.get("play") or {}
+            t = (pl.get("type") or {}).get("type") or ""
+            if not (t.startswith("shot") or t.startswith("goal") or t in ("own-goal", "penalty---saved", "penalty---scored")):
+                continue
+            if pl.get("fieldPositionX") is None:
+                continue
+            shots.append({
+                "clock": (pl.get("clock") or {}).get("displayValue") or "",
+                "side": "home" if (pl.get("team") or {}).get("displayName") == home_name else "away",
+                "goal": bool(pl.get("scoringPlay")) or t.startswith("goal"),
+                "x": pl["fieldPositionX"], "y": pl.get("fieldPositionY", 50),
+                "x2": pl.get("fieldPosition2X", 100), "y2": pl.get("fieldPosition2Y", 50),
+            })
+    except Exception:
+        shots = hit[1] if hit else []
+    _SHOTS_CACHE[eid] = (now, shots)
+    return shots
+
+
+def fetch_live():
+    """直播轻量接口：ESPN 总表 15 秒缓存；竞彩联赛补抓 60 秒缓存合并，
+    避免 54 个联赛每 15 秒全抓打爆 ESPN。失败保留旧数据，沙盘不消失。"""
+    now = time.time()
+    with _LIVE_LOCK:
+        if _LIVE_CACHE["data"] is not None and now - _LIVE_CACHE["ts"] < 15:
+            return _LIVE_CACHE["data"]
+    evs, _ = _fetch_espn_events(_espn_urls((-1, 0)))
+    with _LIVE_LOCK:
+        league_fresh = now - _LIVE_LEAGUE_CACHE["ts"] < 60
+        league_evs = list(_LIVE_LEAGUE_CACHE["events"])
+    if not league_fresh:
+        try:
+            fresh, _ = _fetch_espn_events(
+                [u for u in _espn_urls((0,), leagues=True) if "/all/" not in u])
+            if fresh:
+                league_evs = fresh
+                with _LIVE_LOCK:
+                    _LIVE_LEAGUE_CACHE.update(ts=now, events=fresh)
+        except Exception:
+            pass  # 补抓失败用旧联赛数据，不清空沙盘
+    seen = {e["espnId"] for e in evs}
+    evs = evs + [e for e in league_evs if e["espnId"] not in seen]
+    out = [{
+        "espnId": ev["espnId"], "state": ev["state"],
+        "home": ev.get("homeEn", ""), "away": ev.get("awayEn", ""),
+        "league": ev.get("note") or "参考场次",
+        "kickoff": ev["kickoffBj"].strftime("%Y-%m-%d %H:%M"),
+        "dayKey": ev["kickoffBj"].strftime("%Y-%m-%d"),
+        "statusDetail": ev.get("statusDetail", ""),
+        "clock": ev["clock"],
+        "homeScore": ev["homeScore"],
+        "awayScore": ev["awayScore"],
+        "liveEvents": ev.get("liveEvents", []),
+        "liveStats": ev.get("liveStats", {}),
+    } for ev in evs]
+    # 重点时刻轨迹：进行中/已完场且有事件的场次补射门坐标(上限16场,60秒缓存)
+    _cand = ([e for e in out if e["state"] == "in"]
+             + [e for e in out if e["state"] == "post"])[:16]
+    if _cand:
+        from concurrent.futures import ThreadPoolExecutor
+        try:
+            with ThreadPoolExecutor(max_workers=8) as _ex:
+                for _e, _sh in zip(_cand, _ex.map(_fetch_shots, _cand)):
+                    if _sh:
+                        _e["shots"] = _sh
+        except Exception:
+            pass
+    # 只增不减：新抓取为空/缺统计时保留旧缓存，避免沙盘被清空
+    with _LIVE_LOCK:
+        old_data = _LIVE_CACHE["data"]
+    if not out and old_data:
+        return old_data
+    if old_data:
+        old_by = {e.get("espnId"): e for e in old_data.get("events", [])}
+        for e in out:
+            o = old_by.get(e.get("espnId"))
+            if not o:
+                continue
+            def _has_stats(x):
+                st = x.get("liveStats") or {}
+                return any(v not in (None, "", "0", "0.0", 0)
+                           for side in st.values() if isinstance(side, dict)
+                           for v in side.values())
+            if _has_stats(o) and not _has_stats(e):
+                e["liveStats"] = o.get("liveStats", {})
+            if len(o.get("liveEvents") or []) > len(e.get("liveEvents") or []):
+                e["liveEvents"] = o.get("liveEvents", [])
+            if not e.get("shots") and o.get("shots"):
+                e["shots"] = o["shots"]
+    data = {"fetchedAt": now_bj().strftime("%Y-%m-%d %H:%M:%S"),
+            "events": out}
+    with _LIVE_LOCK:
+        _LIVE_CACHE.update(ts=now, data=data)
+    return data
+
+
+def auto_refresh_loop():
+    while True:
+        time.sleep(60)
+        age = STORE.age()
+        if age is None or age > AUTO_REFRESH_SEC:
+            STORE.refresh()
+            continue
+        # 待结算场次已过开赛100分钟以上时加密刷新，完场后尽快自动结算
+        if age > 180:
+            try:
+                now = now_bj()
+                for e in load_ledger():
+                    if e.get("result") in ("命中", "未中", "作废"):
+                        continue
+                    try:
+                        kt = datetime.strptime(e.get("kickoff") or "",
+                                               "%Y-%m-%d %H:%M").replace(tzinfo=BJ)
+                    except Exception:
+                        continue
+                    if (now - kt).total_seconds() > 100 * 60:
+                        STORE.refresh()
+                        break
+            except Exception:
+                pass
+
+
+
+# ---------------------------------------------------------------- HTTP 服务
+class Handler(BaseHTTPRequestHandler):
+    server_version = "FootballPanel/1.0"
+
+    def log_message(self, fmt, *args):
+        pass                                    # 安静运行，日志走 systemd
+
+    def _send(self, code, body, ctype):
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        if code == 200 and ctype.startswith("text/html"):
+            import hashlib as _hl
+            _etag = '"' + _hl.md5(raw).hexdigest() + '"'
+            if self.headers.get("If-None-Match") == _etag:
+                self.send_response(304)
+                self.send_header("ETag", _etag)
+                self.send_header("Cache-Control", "no-cache, must-revalidate")
+                self.end_headers(); return
+            self._etag = _etag
+        # gzip 压缩大响应，防止弱网截断 IncompleteRead
+        gz = False
+        if len(raw) > 2048 and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            import gzip as _gzip
+            raw = _gzip.compress(raw, compresslevel=6)
+            gz = True
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(raw)))
+        if getattr(self, "_etag", None) and ctype.startswith("text/html"):
+            self.send_header("ETag", self._etag)
+            self.send_header("Cache-Control", "no-cache, must-revalidate")
+        else:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        _path = self.path.split("?")[0]
+        if _path in ("/", "/index.html"):
+            self._send(200, INDEX_HTML, "text/html; charset=utf-8")
+        elif self.path.startswith("/api/live"):
+            self._send(200, json.dumps(fetch_live(), ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif self.path.startswith("/api/panel"):
+            self._send(200, json.dumps(STORE.snapshot(),
+                                       ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif _path == "/healthz":
+            snap_age = STORE.age()
+            self._send(200, json.dumps({
+                "ok": True,
+                "hasData": STORE.data is not None,
+                "jcCount": (STORE.data or {}).get("jcCount", 0),
+                "ageSec": int(snap_age) if snap_age is not None else None,
+                "lastError": STORE.last_error,
+            }), "application/json; charset=utf-8")
+        else:
+            self._send(404, "not found", "text/plain; charset=utf-8")
+
+    def do_POST(self):
+        global _LAST_MANUAL_REFRESH
+        _path = self.path.split("?")[0]
+        if _path == "/api/feedback":
+            try:
+                raw_len = int(self.headers.get("Content-Length") or 0)
+                if raw_len < 0 or raw_len > 16384:
+                    raise ValueError("请求体过大或格式无效")
+                data = json.loads(self.rfile.read(raw_len) or b"{}")
+                text = str(data.get("text") or "").strip()[:2000]
+                contact = str(data.get("contact") or "").strip()[:100]
+                if len(text) < 2:
+                    raise ValueError("建议太短")
+                import hashlib
+                ip = self.client_address[0]
+                ip_hash = hashlib.sha256(str(ip).encode()).hexdigest()[:12]
+                now_ts = time.time()
+                with _FB_LOCK:
+                    hist = [t for t in _FB_RATE.get(ip_hash, []) if now_ts - t < 3600]
+                    if len(hist) >= 10:
+                        self._send(429, json.dumps({"error": "提交过于频繁，请稍后再试"}, ensure_ascii=False),
+                                   "application/json; charset=utf-8")
+                        return
+                    hist.append(now_ts)
+                    _FB_RATE[ip_hash] = hist
+                    if len(_FB_RATE) > 2000:
+                        _FB_RATE.clear()
+                    fb_file = os.path.join(DATA_DIR, "feedback.jsonl")
+                    if os.path.exists(fb_file) and os.path.getsize(fb_file) > FEEDBACK_MAX_BYTES:
+                        raise ValueError("建议存储已达上限")
+                    os.makedirs(DATA_DIR, exist_ok=True)
+                    row = {"ts": now_bj().strftime("%Y-%m-%d %H:%M:%S"),
+                           "text": text, "contact": contact,
+                           "ipHash": ip_hash,
+                           "ua": str(self.headers.get("User-Agent") or "")[:160],
+                           "status": "pending"}
+                    with open(fb_file, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                self._send(200, json.dumps({"ok": True}, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+            except ValueError as e:
+                self._send(400, json.dumps({"error": str(e)}, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+            except Exception:
+                self._send(500, json.dumps({"error": "提交失败，请稍后再试"}, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+        elif _path == "/api/refresh":
+            if ADMIN_TOKEN:
+                from urllib.parse import parse_qs, urlparse
+                tok = (self.headers.get("X-Admin-Token")
+                       or (parse_qs(urlparse(self.path).query).get("token") or [""])[0])
+                if tok != ADMIN_TOKEN:
+                    self._send(403, json.dumps({"error": "unauthorized"}, ensure_ascii=False),
+                               "application/json; charset=utf-8")
+                    return
+            now_ts = time.time()
+            with _REFRESH_LOCK:
+                if now_ts - _LAST_MANUAL_REFRESH < REFRESH_COOLDOWN_SEC:
+                    self._send(429, json.dumps({"error": "refresh cooldown active"}, ensure_ascii=False),
+                               "application/json; charset=utf-8")
+                    return
+                _LAST_MANUAL_REFRESH = now_ts
+            STORE.refresh(wait=True)
+            self._send(200, json.dumps(STORE.snapshot(),
+                                       ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        else:
+            self._send(404, "not found", "text/plain; charset=utf-8")
+
+
+INDEX_HTML = r"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
+<meta name="panel-version" content="2026-12-18-oss1">
+<title>竞彩足球推荐面板</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#eef6f0;color:#17352a}
+header{background:linear-gradient(135deg,#0b5d3b,#0d7a4a);color:#fff;padding:16px clamp(6px,2vw,16px) 0}
+header h1{margin:0;font-size:20px}header .sub{opacity:.85;font-size:12px;margin:4px 0 12px}
+.tabs{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;width:100%;max-width:920px;margin:14px auto 0}
+.tabs button{min-width:0;overflow:hidden;border:0;background:rgba(255,255,255,.14);color:#fff;padding:13px 1px;border-radius:12px 12px 0 0;font-size:clamp(12px,3.5vw,18px);font-weight:600;white-space:nowrap;cursor:pointer}
+.tabs button.on{background:#eef6f0;color:#0b5d3b;font-weight:700}
+main{max-width:920px;margin:0 auto;padding:14px 14px 96px}
+.panel{display:none}.panel.on{display:block}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.daybar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:6px;margin-bottom:8px}.daybar::-webkit-scrollbar{display:none}.daybar button{flex:0 0 auto;padding:6px 11px;font-size:13px;white-space:nowrap}
+.toolbar button,.btn{border:1px solid #c9d4dc;background:#fff;border-radius:8px;padding:7px 13px;cursor:pointer;font-size:14px}
+.toolbar button.on{background:#0d3b2e;color:#fff;border-color:#0d3b2e}
+.card{background:#ffffff;box-shadow:0 2px 10px rgba(11,93,59,.06);border:1px solid #d8eadd;border-radius:16px;padding:13px 15px;margin-bottom:11px}
+.meta{font-size:12px;color:#6b7a86;display:flex;gap:10px;flex-wrap:wrap}
+.teams{font-size:17px;font-weight:700;margin:5px 0}
+.countdown{color:#c0392b;font-weight:700}
+.odds{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:9px 0}
+.odd{border:1px solid #d7e0e7;border-radius:9px;padding:8px;text-align:center;cursor:pointer;background:#fbfcfd}
+.odd b{display:block;font-size:14px;font-weight:600}.odd span{font-size:12px;color:#6b7a86}
+.odd.sel{background:#0d3b2e;color:#fff;border-color:#0d3b2e}.odd.sel span{color:#cfe6dc}
+.info{font-size:13px;color:#44545f;line-height:1.65}
+.valueTip{font-size:12.5px;font-weight:700;border-radius:7px;padding:5px 8px;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.valueTip.candidate{color:#0b5d3b;background:#e3f4e9}.valueTip.none,.valueTip.weak{color:#8a97a3;background:#eef2f0}.valueTip.hot{color:#b03a2e;background:#fdecea}
+.shadow{font-size:12px;color:#7a6a2f;background:#fdf8e3;border-radius:7px;padding:5px 8px;margin-top:7px}
+.rating{font-weight:700}.r-推荐{color:#0d7a4a}.r-谨慎{color:#b8860b}.r-观望{color:#8a97a3}
+table{width:100%;border-collapse:collapse;background:#fff;font-size:13px}
+th,td{border-bottom:1px solid #e6ecef;padding:8px 6px;text-align:left}
+#recordTable{font-size:12px}
+#recordTable th,#recordTable td{white-space:nowrap;padding:7px 4px}
+@media(max-width:480px){#recordTable{font-size:10px;letter-spacing:-.2px}#recordTable th,#recordTable td{padding:6px 2px}}
+.statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}
+.stat{background:#fff;border:1px solid #e1e8ed;border-radius:11px;padding:13px}
+.stat b{font-size:22px;display:block}.stat span{font-size:12px;color:#6b7a86}
+.slipTabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.slipTabs button{border:1px solid #c9d4dc;background:#fff;border-radius:16px;padding:6px 13px;cursor:pointer}
+.slipTabs button.on{background:#0d3b2e;color:#fff}
+.calc{background:#fff;border:1px solid #d8eadd;border-radius:16px;padding:14px;line-height:1.9;font-size:14px}
+.calc input,.calc select{padding:6px;border:1px solid #c9d4dc;border-radius:7px;width:90px}
+.note{font-size:12px;color:#6b7a86;line-height:1.7}
+.rankRow{display:grid;grid-template-columns:minmax(0,1fr) 118px;gap:8px;align-items:start;padding:8px 0;border-bottom:1px solid #e3efe7}
+.rankRow:last-child{border-bottom:none}
+.rankLeft{min-width:0;line-height:1.55;font-size:15px;white-space:nowrap;overflow:hidden}
+.rankTeam{white-space:nowrap}
+.rankRight{width:118px;line-height:1.55;white-space:nowrap;font-size:15px;color:inherit;font-weight:400}
+.rankLine{display:grid;grid-template-columns:3em 54px;justify-content:end;text-align:left}
+.rankLab,.rankVal{font-size:inherit;color:inherit;font-weight:400}
+.rankStars{display:block;width:100%;text-align:right;white-space:nowrap;font-size:16px;letter-spacing:2px;line-height:1.4;margin-top:2px}
+@media(max-width:480px){.rankRow{grid-template-columns:minmax(0,1fr) 112px;gap:6px}.rankRight{width:112px;font-size:14px}.rankLine{grid-template-columns:3em 50px}.rankStars{font-size:15px;letter-spacing:1px}}
+.spark{display:flex;align-items:center;gap:12px}
+.play{margin-top:9px;border-top:1px dashed #d8eadd;padding-top:8px}
+.play h4{margin:0 0 6px;font-size:13px;color:#0b5d3b}
+.grid{display:grid;gap:6px}.g3{grid-template-columns:repeat(3,1fr)}.g4{grid-template-columns:repeat(4,1fr)}.g8{grid-template-columns:repeat(4,1fr)}
+.cell{border:1px solid #e1e8ed;border-radius:8px;padding:6px 2px;text-align:center;background:#fbfcfd;font-size:13px;cursor:pointer}
+.cell.sel{background:#0d3b2e;color:#fff;border-color:#0d3b2e}.cell.sel span{color:#cfe6dc}
+.chip{display:inline-block;border:1px solid #0b5d3b;color:#0b5d3b;border-radius:14px;padding:3px 10px;margin:2px;cursor:pointer;font-size:13px;background:#eef7f1}
+#toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);background:rgba(13,59,46,.94);color:#fff;padding:9px 16px;border-radius:18px;font-size:13px;display:none;z-index:8;max-width:88vw;text-align:center}
+.cell b{display:block;font-size:13px;font-weight:600}.cell span{font-size:11px;color:#6b7a86}
+.card.ref{border-style:dashed;background:#f7f9f8}
+.badge{background:#eef2f0;color:#6b7a86;border-radius:6px;padding:1px 6px}
+.badge.jc{background:#0b5d3b;color:#fff}
+details.play summary{cursor:pointer;font-size:13px;color:#0b5d3b;font-weight:700}
+.scoreTop{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:7px}
+.scoreTopLab{font-size:12px;color:#6b7a86;font-weight:700}
+.scoreCap{display:inline-flex;align-items:baseline;gap:6px;border:1px solid #d8eadd;background:#eef7f1;border-radius:14px;padding:3px 10px}
+.scoreCap b{font-size:13px;font-weight:600;color:#0d3b2e}
+.scoreCap span{font-size:11px;color:#6b7a86}
+.formBox{font-size:11px;color:#5b6b76;margin:2px 0 8px;line-height:1.7}
+.formTitle{font-weight:700;color:#0b5d3b;font-size:11px}
+.formRow{display:grid;grid-template-columns:minmax(48px,1fr) auto auto auto;gap:2px clamp(4px,2vw,10px);align-items:center;white-space:nowrap;font-size:clamp(11px,3.2vw,13px)}
+.formTeam{font-weight:600;color:#0d3b2e;overflow:hidden;text-overflow:ellipsis}
+.formSeg{white-space:nowrap}
+
+.fw{color:#0b5d3b;font-weight:700}.fd{color:#8a97a3;font-weight:700}.fl{color:#c0392b;font-weight:700}
+.refNote{font-size:12px;color:#8a97a3;margin-top:6px}
+.dayHead{font-size:15px;font-weight:700;color:#0b5d3b;margin:14px 2px 8px}
+footer{max-width:920px;margin:0 auto;padding:6px 14px 30px;font-size:12px;color:#8a97a3;line-height:1.7}
+#bottomSlip{position:fixed;left:0;right:0;bottom:0;background:rgba(255,255,255,.96);border-top:1px solid #d8eadd;box-shadow:0 -3px 14px rgba(11,93,59,.10);z-index:5}
+.bsInner{max-width:920px;margin:0 auto;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px}
+.bsInner .btn{background:#0b5d3b;color:#fff;border-color:#0b5d3b;font-weight:700}
+#lock{position:fixed;inset:0;background:rgba(13,59,46,.96);color:#fff;display:none;align-items:center;justify-content:center;z-index:9}
+#lock .box{text-align:center}#lock input{padding:10px;border-radius:8px;border:0;font-size:16px;text-align:center}
+@media(max-width:560px){.teams{font-size:15px}header{padding:16px 8px 0}.tabs{gap:3px}.tabs button{padding:13px 1px;font-size:15px}table{font-size:12px}}
+.liveBadge{display:inline-block;background:#c0392b;color:#fff;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:700}
+.liveBadge.fin{background:#8a97a3}.liveBadge.pre{background:#0b5d3b}
+.liveScore{font-size:30px;font-weight:800;text-align:center;margin:6px 0;color:#0d3b2e}
+.shotSvg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.pitch{position:relative;height:120px;border-radius:12px;margin:10px 0;overflow:hidden;background:linear-gradient(90deg,#2e9e63 var(--hp,50%),#57b87e var(--hp,50%))}
+.pitch:before{content:"";position:absolute;left:50%;top:0;bottom:0;width:2px;background:rgba(255,255,255,.75)}
+.pitch:after{content:"";position:absolute;left:50%;top:50%;width:64px;height:64px;border:2px solid rgba(255,255,255,.75);border-radius:50%;transform:translate(-50%,-50%)}
+.pitch .boxL,.pitch .boxR{position:absolute;top:26px;width:52px;height:68px;border:2px solid rgba(255,255,255,.75)}
+.pitch .boxL{left:0;border-left:0}.pitch .boxR{right:0;border-right:0}
+.pitch .pLab{position:absolute;top:6px;color:#fff;font-size:12px;font-weight:700;text-shadow:0 1px 3px rgba(0,0,0,.35);z-index:1}
+.statBar{display:grid;grid-template-columns:44px 1fr 64px 1fr 44px;align-items:center;gap:6px;font-size:12px;margin:5px 0}
+.statBar .bar{height:8px;background:#e3efe7;border-radius:4px;overflow:hidden;display:flex}
+.statBar .bar i{display:block;height:100%;background:#0d7a4a}
+.statBar .bar.r{justify-content:flex-end}.statBar .bar.r i{background:#b8860b}
+.statBar .lab{text-align:center;color:#6b7a86}.statBar .v{text-align:center;font-weight:700}
+.tline{position:relative;height:26px;margin:8px 4px 2px;border-top:2px solid #d8eadd}
+.tline .mk{position:absolute;top:-7px;transform:translateX(-50%);font-size:11px;white-space:nowrap}
+.evList{font-size:13px;line-height:1.9;color:#44545f}
+.watch{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
+.watch a{border:1px solid #0b5d3b;color:#0b5d3b;border-radius:16px;padding:5px 13px;text-decoration:none;font-size:13px;background:#eef7f1;font-weight:600}
+.watch a.paid{border-color:#b07d2b;color:#8a5f14;background:#fdf6e7}
+.watch .wlab{font-size:12px;font-weight:700;color:#0b5d3b}
+.watch .wlab.paid{color:#8a5f14}
+.chan{font-size:13px;line-height:2}
+.chan a{color:#0b5d3b;font-weight:600;text-decoration:none}
+.freeTag{background:#0b5d3b;color:#fff;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:700}
+.paidTag{background:#b07d2b;color:#fff;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:700}
+</style></head><body>
+<header style="text-align:center"><h1 style="text-align:center">竞彩足球推荐面板 <small style="font-size:12px;opacity:.8"></small></h1>
+<nav class="tabs" id="tabs">
+<button data-t="today" class="on">推荐</button><button data-t="live">直播</button><button data-t="slip">串单</button>
+<button data-t="record">战绩</button><button data-t="move">赔率</button><button data-t="feedback">建议</button><button data-t="about">说明</button>
+</nav></header>
+<main>
+<section class="panel on" id="p-today">
+<div class="note" id="fetchedAt" style="text-align:right"></div><div class="toolbar daybar" id="dayFilter"></div>
+<div id="hero"></div><div class="toolbar" id="leagueFilter"></div><div id="matchList"></div></section>
+
+<section class="panel" id="p-live">
+<div id="liveList"></div></section>
+
+<section class="panel" id="p-slip">
+<div class="slipTabs" id="slipTabs"></div>
+<div class="toolbar"><button id="newSlip">＋ 新建串单</button><button id="delSlip">删除当前串单</button><button id="clearSlip">清空选择</button></div>
+<div id="slipList"></div>
+<div class="calc" id="slipCalc"></div>
+<p class="note">玩法说明：同一场比赛一张票只能选一种玩法（胜平负、让球、比分、总进球、半全场五选一），同玩法内可复选；不同场次可混合过关，也可跨销售日串同一张票。串关上限：胜平负/让球/总进球/半全场最多8串1，比分最多4串1，混合过关按所含玩法最低上限。比分/总进球/半全场理论命中率按赔率去水估算。容错串关如 3串4＝3注2串1＋1注3串1，4串11＝6注2串1＋4注3串1＋1注4串1，错一场也能中一部分。</p>
+</section>
+
+<section class="panel" id="p-record">
+<div id="recordContent">
+<p class="note" id="recordUpdated">战绩加载中…</p>
+<div class="statgrid" id="recordStats"></div>
+<div class="card" style="padding:0;overflow:auto"><table id="recordTable"></table></div>
+</div>
+</section>
+
+<section class="panel" id="p-move">
+<div class="card"><b>赔率变化（积累中）</b><div class="note">面板已每10分钟采集竞彩赔率快照。下图为当前竞彩赔率去水概率 对 参考盘概率的两点对比，<b>不是历史曲线</b>；快照序列攒够后此处显示真实赔率走势小图。</div></div>
+<div id="moveList"></div></section>
+
+<section class="panel" id="p-feedback">
+<div class="card"><b>优化建议</b>
+<p><textarea id="fbText" rows="7" maxlength="2000" placeholder="写下你的优化建议：哪里不好用、希望加什么、哪场推荐不合理…" style="width:100%;padding:10px;border:1px solid #cbd5d1;border-radius:10px;font-size:15px"></textarea></p>
+<p><input id="fbContact" maxlength="100" placeholder="昵称/联系方式（可选）" style="width:100%;padding:10px;border:1px solid #cbd5d1;border-radius:10px;font-size:15px"></p>
+<p><button class="btn" id="fbBtn" style="background:#0b5d3b;color:#fff;border-color:#0b5d3b;padding:10px 22px">提交建议</button></p>
+<p class="note" id="fbMsg"></p></div></section>
+
+<section class="panel" id="p-about">
+<div class="card info">
+<p><b>怎么看</b>：推荐页只显示体彩在售场次。主推是最可能方向，星越多越稳；价值差看赔率划不划算，两者不是一回事。</p>
+<p><b>价值差</b>：价值差＝天机概率×赔率－1。大于0是价值候选，－2%～0接近合理，－8%以下观望。例：概率56%、赔率1.70，价值差约－4.8%，长期每投100约亏4.8。热门低赔容易中但价值为负，不适合串关。</p>
+<p><b>让球价值</b>：同理算让球盘，方向是让球后的主胜/平/客胜，串关选让球时参考。</p>
+<p><b>天机模型</b>：赔率去水概率为地基，再用战意（保级/争冠/欧战）、近5场、赛程密度、首发伤停、赔率异动、杯赛爆冷风险小幅修正，单场上限4.5个百分点。因果只在后台算，不在卡片展示；与主推冲突仅记录不降星。模型影子验证中，不改账本主推。</p>
+<p><b>数据</b>：面板精简展示，后台全量收集：体彩SP每10分钟快照、参考盘、排名近况、首发伤停、新闻、天气距离、直播沙盘轨迹。抓不到如实暂无，不编造，不用内幕传闻。</p>
+<p><b>直播/赔率</b>：直播只播体彩场次沙盘；赔率页是竞彩与参考盘概率对比，快照攒够后显示真实走势。</p>
+<p><b>建议</b>：建议页提交不公开，整理后商议再改，不擅自改面板。</p>
+<p><b>风险</b>：竞彩返还率约88%，长期期望为负，串关越多抽水越狠。本面板只作数据分析，不构成投注建议，未满18岁不得购彩。</p>
+</div></section>
+</main>
+<div id="fbModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99;align-items:center;justify-content:center;padding:20px"><div style="background:#fff;border-radius:16px;padding:24px;max-width:360px;width:100%;text-align:center"><h3 style="margin:0 0 10px">提交成功</h3><p class="note">已收到，谢谢。</p><button class="btn" id="fbClose" style="background:#0b5d3b;color:#fff;border-color:#0b5d3b;padding:10px 28px">关闭</button></div></div>
+<div id="bottomSlip"></div><div id="toast"></div>
+<script>
+let DATA={today:'',tomorrow:'',matches:[]};
+let day='all', onlyJc=true, league='全部';
+let slips=[{name:'串单1',sel:{}}], curSlip=0;
+const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const pct=v=>v==null?'--':Math.round(v*100)+'%';
+const LBL={home:'主胜',draw:'平局',away:'客胜'};
+const LZH={'Copa del Rey':'国王杯','Serie A':'意甲','Serie B':'意乙','LALIGA':'西甲','LALIGA 2':'西乙','English Premier League':'英超','Premier League':'英超','Liga Portugal':'葡超','Turkish Super Lig':'土超','Greek Super League':'希超','Saudi Pro League':'沙特联','South African Premiership':'南非超','EFL League One':'英甲','EFL League Two':'英乙','EFL Championship':'英冠','National League':'英全国联','SPFL Championship':'苏冠','Scottish Premiership':'苏超','Keuken Kampioen Divisie':'荷乙','Japanese J1 League':'日职','Japanese J2 League':'日职乙','Liga MX Femenil':'墨女超','Liga MX':'墨超','Carabao Cup':'英联杯','Coppa Italia':'意大利杯','Copa Colombia':'哥杯','Copa Argentina':'阿杯','Coupe de France':'法杯','DFB-Pokal':'德杯','KNVB Cup':'荷杯','Bundesliga':'德甲','Bundesliga 2':'德乙','Ligue 1':'法甲','Ligue 2':'法乙','Eredivisie':'荷甲','UEFA Champions League':'欧冠','UEFA Europa League':'欧联','UEFA Conference League':'欧协联','UEFA Youth League':'青年欧冠','FA Cup':'足总杯','A-League Men':'澳超','A-League Women':'澳女超','A-League':'澳超','Colombian Primera A':'哥甲','Intercontinental Cup':'洲际杯','FIFA Club World Cup':'世俱杯','Club World Cup':'世俱杯','FIFA World Cup':'世界杯','World Cup':'世界杯','Belgian Pro League':'比甲','Austrian Bundesliga':'奥甲','Swiss Super League':'瑞士超','Danish Superliga':'丹超','Swedish Allsvenskan':'瑞典超','Norwegian Eliteserien':'挪超','Finnish Veikkausliiga':'芬超','Major League Soccer':'美职联','MLS':'美职联','Brazilian Serie A':'巴甲','Argentine Primera Division':'阿甲','Korean K League 1':'韩职','K League 1':'韩职','Chinese Super League':'中超','Indian Super League':'印超','Russian Premier League':'俄超','Ukrainian Premier League':'乌超','Czech First League':'捷甲','Polish Ekstraklasa':'波甲','Croatian Football League':'克甲','Serbian SuperLiga':'塞超','Romanian SuperLiga':'罗超','Bulgarian First League':'保甲','Hungarian NB I':'匈甲','Israeli Premier League':'以色列超','Qatar Stars League':'卡星联','UAE Pro League':'阿联酋超','Egyptian Premier League':'埃及超','Moroccan Botola':'摩甲','Chilean Primera Division':'智甲','Peruvian Liga 1':'秘甲','Uruguayan Primera Division':'乌甲','Paraguayan Primera Division':'巴拉甲','Ecuadorian Serie A':'厄甲','Venezuelan Primera Division':'委甲','Costa Rican Primera Division':'哥斯甲','USL Championship':'美冠联','NWSL':'美女超','Women\'s Super League':'英女超','WSL':'英女超','Primera Division':'甲级联赛','Segunda Division':'乙级联赛'};
+const LSTAGE={'Final':'决赛','Finals':'总决赛','Semifinals':'半决赛','Semi-finals':'半决赛','Quarterfinals':'四分之一决赛','Quarter-finals':'四分之一决赛','Round of 32':'32强赛','Round of 16':'16强赛','Round of 64':'64强赛','League Phase':'联赛阶段','Group Stage':'小组赛','Group Phase':'小组赛','Play-offs':'附加赛','Playoffs':'附加赛','Playoff':'附加赛','Apertura':'开幕阶段','Clausura':'闭幕阶段','Qualifying':'资格赛','Qualification':'资格赛','First Round':'第一轮','Second Round':'第二轮','Third Round':'第三轮','Fourth Round':'第四轮','Fifth Round':'第五轮','Relegation Round':'保级轮','Championship Round':'争冠轮','Regular Season':'常规赛','Knockout Round':'淘汰赛','Knockout Phase':'淘汰赛阶段'};
+const LWORD=[['A-League Women','澳女超'],['A-League Men','澳超'],['A-League','澳超'],['Bundesliga','德甲'],['Eredivisie','荷甲'],['Ligue 1','法甲'],['Ligue 2','法乙'],['Serie A','意甲'],['Serie B','意乙'],['FA Cup','足总杯'],['Champions Cup','冠军杯'],['Champions','冠军'],['Unknown','未知'],['UEFA Champions League','欧冠'],['UEFA Europa League','欧联杯'],['UEFA Conference League','欧协联'],['Champions League','欧冠'],['Europa League','欧联'],['Conference League','欧协联'],['Intercontinental Cup','洲际杯'],['Club World Cup','世俱杯'],['World Cup','世界杯'],['Premier League','超级联赛'],['Super League','超级联赛'],['Pro League','职业联赛'],['Primera A','甲级联赛'],['Primera Division','甲级联赛'],['Segunda Division','乙级联赛'],['South African','南非'],['Colombian','哥伦比亚'],['Argentine','阿根廷'],['Brazilian','巴西'],['Mexican','墨西哥'],['Japanese','日本'],['Korean','韩国'],['Chinese','中国'],['Australian','澳大利亚'],['American','美国'],['English','英格兰'],['Scottish','苏格兰'],['Welsh','威尔士'],['Spanish','西班牙'],['Italian','意大利'],['German','德国'],['French','法国'],['Portuguese','葡萄牙'],['Dutch','荷兰'],['Belgian','比利时'],['Turkish','土耳其'],['Greek','希腊'],['Saudi','沙特'],['Russian','俄罗斯'],['Ukrainian','乌克兰'],['Polish','波兰'],['Czech','捷克'],['Croatian','克罗地亚'],['Serbian','塞尔维亚'],['Romanian','罗马尼亚'],['Bulgarian','保加利亚'],['Hungarian','匈牙利'],['Israeli','以色列'],['Egyptian','埃及'],['Moroccan','摩洛哥'],['Chilean','智利'],['Peruvian','秘鲁'],['Uruguayan','乌拉圭'],['Paraguayan','巴拉圭'],['Ecuadorian','厄瓜多尔'],['Venezuelan','委内瑞拉'],['Femenil','女足'],['Women','女足'],['Men','男足'],['Championship','锦标赛'],['Division','级别联赛'],['League','联赛'],['Cup','杯'],['Copa','杯'],['Coppa','杯'],['Coupe','杯'],['Trophy','奖杯赛'],['Shield','盾杯'],['Super','超级'],['First','甲级'],['Second','乙级'],['Third','丙级'],['National','全国'],['Regional','地区'],['Youth','青年'],['Reserve','预备队'],['Friendly','友谊赛'],['International','国际'],['European','欧洲'],['Asian','亚洲'],['African','非洲'],['North American','北美'],['South American','南美'],['Central American','中美'],['Oceania','大洋洲'],['UEFA','欧足联'],['FIFA','国际足联'],['AFC','亚足联'],['CAF','非洲足联'],['CONCACAF','中北美足联'],['CONMEBOL','南美足联'],['EFL','英格兰足球联赛'],['SPFL','苏格兰职业足球联赛']];
+function lzh(l){if(!l)return l;if(LZH[l])return LZH[l];
+ const parts=String(l).split(',').map(x=>x.trim()).filter(Boolean);
+ let base=parts[0]||l;
+ const stageText=parts.slice(1).join(' ');
+ if(base==='Colombian Primera A'&&/Finals/.test(stageText))return '哥甲总决赛';
+ if(LZH[base])return LZH[base];
+ return lzhWord(base)}
+function lzhWord(s){let out=' '+String(s)+' ';
+ for(const [en,zh] of LWORD){out=out.replace(new RegExp('(^|[\\s\\-])'+en.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?=$|[\\s\\-,])','gi'),'$1'+zh)}
+ return out.replace(/\s+/g,'').replace(/·+/g,'·').trim()}
+const TZH={"Arsenal": "阿森纳", "Chelsea": "切尔西", "Liverpool": "利物浦", "Manchester City": "曼城", "Manchester United": "曼联", "Tottenham Hotspur": "热刺", "Newcastle United": "纽卡斯尔", "Aston Villa": "阿斯顿维拉", "Brighton & Hove Albion": "布莱顿", "West Ham United": "西汉姆联", "Everton": "埃弗顿", "Fulham": "富勒姆", "Brentford": "布伦特福德", "Crystal Palace": "水晶宫", "Wolverhampton Wanderers": "狼队", "Nottingham Forest": "诺丁汉森林", "Bournemouth": "伯恩茅斯", "Leeds United": "利兹联", "Sunderland": "桑德兰", "Burnley": "伯恩利", "Hull City": "赫尔城", "Leicester City": "莱斯特城", "Southampton": "南安普顿", "Ipswich Town": "伊普斯维奇", "Real Madrid": "皇家马德里", "Barcelona": "巴塞罗那", "Atlético Madrid": "马德里竞技", "Atletico Madrid": "马德里竞技", "Sevilla": "塞维利亚", "Real Betis": "皇家贝蒂斯", "Villarreal": "比利亚雷亚尔", "Real Sociedad": "皇家社会", "Athletic Club": "毕尔巴鄂竞技", "Valencia": "瓦伦西亚", "Espanyol": "西班牙人", "Celta Vigo": "塞尔塔", "Getafe": "赫塔费", "Osasuna": "奥萨苏纳", "Mallorca": "马洛卡", "Girona": "赫罗纳", "Rayo Vallecano": "巴列卡诺", "Alavés": "阿拉维斯", "Elche": "埃尔切", "Levante": "莱万特", "Real Oviedo": "皇家奥维耶多", "Real Zaragoza": "皇家萨拉戈萨", "FC Cartagena": "卡塔赫纳", "Zamora CF": "萨莫拉", "Antequera CF": "安特克拉", "CE Europa": "欧罗巴", "Málaga": "马拉加", "Eldense": "埃尔登塞", "FC Andorra": "安道尔", "Juventus": "尤文图斯", "Inter Milan": "国际米兰", "AC Milan": "米兰", "Napoli": "那不勒斯", "Roma": "罗马", "Lazio": "拉齐奥", "Atalanta": "亚特兰大", "Fiorentina": "佛罗伦萨", "Bologna": "博洛尼亚", "Torino": "都灵", "Udinese": "乌迪内斯", "Genoa": "热那亚", "Cagliari": "卡利亚里", "Empoli": "恩波利", "Monza": "蒙扎", "Como": "科莫", "Parma": "帕尔马", "Lecce": "莱切", "Verona": "维罗纳", "Pisa": "比萨", "Sassuolo": "萨索洛", "Cremonese": "克雷莫纳", "Palermo": "巴勒莫", "Bayern Munich": "拜仁慕尼黑", "Borussia Dortmund": "多特蒙德", "RB Leipzig": "莱比锡红牛", "Bayer Leverkusen": "勒沃库森", "Eintracht Frankfurt": "法兰克福", "VfB Stuttgart": "斯图加特", "Borussia Mönchengladbach": "门兴格拉德巴赫", "Wolfsburg": "沃尔夫斯堡", "Freiburg": "弗赖堡", "Hoffenheim": "霍芬海姆", "Werder Bremen": "云达不来梅", "Mainz": "美因茨", "Augsburg": "奥格斯堡", "Union Berlin": "柏林联合", "Hamburger SV": "汉堡", "FC Köln": "科隆", "St. Pauli": "圣保利", "Heidenheim": "海登海姆", "Paris Saint-Germain": "巴黎圣日耳曼", "Marseille": "马赛", "Monaco": "摩纳哥", "Lille": "里尔", "Lyon": "里昂", "Nice": "尼斯", "Lens": "朗斯", "Rennes": "雷恩", "Nantes": "南特", "Toulouse": "图卢兹", "Strasbourg": "斯特拉斯堡", "Montpellier": "蒙彼利埃", "Sochaux": "索肖", "Auxerre": "欧塞尔", "Brest": "布雷斯特", "Le Havre": "勒阿弗尔", "Metz": "梅斯", "Angers": "昂热", "Lorient": "洛里昂", "Paris FC": "巴黎", "Ajax": "阿贾克斯", "PSV Eindhoven": "埃因霍温", "Feyenoord": "费耶诺德", "AZ Alkmaar": "阿尔克马尔", "FC Twente": "特温特", "FC Utrecht": "乌得勒支", "FC Volendam": "福伦丹", "FC Eindhoven": "埃因", "Benfica": "本菲卡", "Porto": "波尔图", "Sporting CP": "葡萄牙体育", "Braga": "布拉加", "Club Brugge": "布鲁日", "Anderlecht": "安德莱赫特", "Galatasaray": "加拉塔萨雷", "Fenerbahçe": "费内巴切", "Besiktas": "贝西克塔斯", "Beşiktaş": "贝西克塔斯", "Trabzonspor": "特拉布宗体育", "Gaziantep FK": "加济安泰普", "Olympiacos": "奥林匹亚科斯", "Panathinaikos": "帕纳辛奈科斯", "AEK Athens": "雅典", "Kifisia": "基菲西亚", "OFI Crete": "克里特", "Gamba Osaka": "大阪钢巴", "Kashima Antlers": "鹿岛鹿角", "Machida Zelvia": "町田泽维亚", "Kashiwa Reysol": "柏太阳神", "Urawa Red Diamonds": "浦和红钻", "Yokohama F. Marinos": "横滨水手", "Kawasaki Frontale": "川崎前锋", "Vissel Kobe": "神户胜利船", "Jeonbuk Hyundai Motors": "全北现代", "Ulsan HD": "蔚山现代", "FC Seoul": "首尔", "Pohang Steelers": "浦项制铁", "Adelaide United": "阿德莱德联", "Brisbane Roar": "布里斯班狮吼", "Sydney FC": "悉尼", "Melbourne Victory": "墨尔本胜利", "Melbourne City": "墨尔本城", "Perth Glory": "珀斯光荣", "Wellington Phoenix": "惠灵顿凤凰", "Inter Miami CF": "迈阿密国际", "LA Galaxy": "洛杉矶银河", "Los Angeles FC": "洛杉矶", "New York City FC": "纽约城", "Seattle Sounders FC": "西雅图海湾人", "Al Hilal": "利雅得新月", "Al Nassr": "利雅得胜利", "Al Ahli": "吉达国民", "Al Ittihad": "吉达联合", "Al Qadsiah": "胡拜尔卡迪西亚", "Al Hazem": "哈森姆", "Al Fateh": "费哈", "Al Kholood": "科鲁德", "Al Shabab": "利雅得青年人", "Neom SC": "尼欧姆", "Bradford City": "布拉德福德城", "América": "墨西哥美洲", "Pumas UNAM": "美洲狮", "América de Cali": "卡利美洲", "Once Caldas": "卡尔达斯十一人"};
+const tzh=n=>{let v=TZH[n]||n;return String(v).replace(/FC$/,'').replace(/\bFC\b/g,'').replace(/\bAEK\b/g,'').trim()};
+
+
+document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x===b));
+ document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('on',p.id==='p-'+b.dataset.t));
+ if(b.dataset.t==='slip')renderSlip(); if(b.dataset.t==='record'){renderRecord();loadData();}
+ if(b.dataset.t==='live'){renderLive();refreshLive();} if(b.dataset.t==='move')renderMove();});
+function dayLabel(d){return d.slice(5)}
+function renderDays(){const ds=DATA.saleDays||[];
+ if(day!=='all'&&!ds.includes(day))day='all';
+ $('dayFilter').innerHTML=[['all','全部销售日'],...ds.map(d=>[d,dayLabel(d)])]
+  .map(([v,l])=>`<button class="${day===v?'on':''}" onclick="day='${v}';SHOW_N=40;renderMatches()">${l}</button>`).join('');}
+function visible(){return DATA.matches.slice().sort((a,b)=>a.dayKey.localeCompare(b.dayKey)||(b.isJc?1:0)-(a.isJc?1:0)||String(a.jcCode||'').localeCompare(String(b.jcCode||''))).filter(m=>(day==='all'||m.dayKey===day)&&(!onlyJc||m.isJc)&&(league==='全部'||m.league===league))}
+function renderLeagues(){const ls=['全部',...new Set(DATA.matches.filter(m=>(day==='all'||m.dayKey===day)&&(!onlyJc||m.isJc)).map(m=>m.league))];
+ if(!ls.includes(league))league='全部';
+ $('leagueFilter').innerHTML=ls.map(l=>`<button class="${l===league?'on':''}" onclick="league='${l.replace(/'/g,"")}';SHOW_N=40;renderLeagues();renderMatches()">${esc(l==='全部'?'全部':lzh(l))}</button>`).join('');}
+function renderBottom(){const sel=slips[curSlip].sel,n=Object.keys(sel).length;
+ const legs=Object.entries(sel);let comb=1;legs.forEach(([id])=>{const m=DATA.matches.find(x=>x.id===id),v=selOf(id);if(m&&v)comb*=Math.max(...v.keys.map(k=>playOdds(m,v.play,k)||1))});
+ $('bottomSlip').innerHTML=`<div class="bsInner"><span>串关单（${esc(slips[curSlip].name)}）：${n?n+'场 · 最高组合赔率 '+comb.toFixed(2):'点任意玩法赔率加入串单'}</span><button class="btn" onclick="document.querySelector('[data-t=slip]').click()">去组串单</button></div>`;}
+const PLAY={spf:'胜平负',rq:'让球胜平负',bf:'比分',jq:'总进球数',bqc:'半全场'};
+function selOf(id){const v=slips[curSlip].sel[id];if(!v)return null;return Array.isArray(v)?{play:'spf',keys:v}:v}
+function isSel(id,play,k){const v=selOf(id);return !!v&&v.play===play&&v.keys.includes(k)}
+function devigJS(d){const ks=Object.keys(d||{}).filter(k=>d[k]>1);const t=ks.reduce((a,k)=>a+1/d[k],0);const o={};ks.forEach(k=>o[k]=(1/d[k])/t);return o}
+function playOdds(m,play,k){if(play==='spf')return m.odds?.[k];if(play==='rq')return m.handicapOdds?.[k];
+ if(play==='bf')return m.scoreOdds?.[k];if(play==='jq')return m.goalOdds?.[k];if(play==='bqc')return m.halfOdds?.[k]}
+function playProb(m,play,k){if(play==='spf')return m.probs?.[k]||0;if(play==='rq')return m.handicapProbs?.[k]||0;
+ if(play==='bf'){const o=(m.scoreOptions||[]).find(x=>x.label===k);return o?o.prob:0}
+ if(play==='jq')return devigJS(m.goalOdds)[k]||0;if(play==='bqc')return devigJS(m.halfOdds)[k]||0;return 0}
+function optLabel(play,k){if(play==='spf'||play==='rq')return LBL[k];if(play==='jq')return k==='7'?'7球以上':k+'球';
+ if(play==='bqc'){const W={'3':'胜','1':'平','0':'负'};return W[k[0]]+W[k[2]]}return k}
+function playOutcomes(m,play){if(play==='spf'||play==='rq')return['home','draw','away'];
+ if(play==='bf')return Object.keys(m.scoreOdds||{});if(play==='jq')return Object.keys(m.goalOdds||{});
+ if(play==='bqc')return Object.keys(m.halfOdds||{});return[]}
+let toastTimer=null;
+function toast(msg){const t=$('toast');t.textContent=msg;t.style.display='block';
+ clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.style.display='none',2600)}
+function playGrid(title,cells,cls){return `<div class="play"><h4>${title}</h4><div class="grid ${cls}">${cells}</div></div>`}
+let openPlays=new Set(),closedPlays=new Set();
+function toggleFold(el,id,play){const key=id+'|'+play,willOpen=!el.parentElement.open;
+ if(willOpen){openPlays.add(key);closedPlays.delete(key)}else{closedPlays.add(key);openPlays.delete(key)}}
+function foldOpen(m,play){const key=m.id+'|'+play,v=selOf(m.id);
+ return !closedPlays.has(key)&&(openPlays.has(key)||(v&&v.play===play))}
+function foldPlay(m,play,title,cells,cls,count){
+ return `<details class="play"${foldOpen(m,play)?' open':''}><summary onclick="toggleFold(this,'${m.id}','${play}')">${title} · 点开看全部${count}项</summary><div class="grid ${cls}" style="margin-top:6px">${cells}</div></details>`}
+function cell(m,play,k,label){const odds=playOdds(m,play,k);
+ if(odds==null)return `<div class="cell" style="cursor:default"><span>${esc(label)}</span><b>暂无</b></div>`;
+ return `<div class="cell ${isSel(m.id,play,k)?'sel':''}" onclick="toggleSel('${m.id}','${play}','${k}')"><span>${esc(label)}</span><b>${odds}</b></div>`}
+function formHtml(m){
+ const side=(name,form,record,rank)=>{
+  const chips=String(form||'').split('').map(c=>c==='W'?'<span class="fw">胜</span>':c==='D'?'<span class="fd">平</span>':c==='L'?'<span class="fl">负</span>':'').join('');
+  const rec=String(record||'').split('-');
+  const recTxt=rec.length===3?`赛季${rec[0]}-${rec[1]}-${rec[2]}`:(record?'赛季'+esc(record):'');
+  return `<div class="formRow"><span class="formTeam">${esc(tzh(name))}</span><span class="formSeg">${chips?'近5场 '+chips:'近况暂无'}</span><span class="formSeg">${recTxt}</span><span class="formSeg">${rank?'第'+rank+'名':''}</span></div>`};
+ return `<div class="formBox"><div class="formTitle">近况</div>${side(m.home,m.homeForm,m.homeRecord,m.homeRank)}${side(m.away,m.awayForm,m.awayRecord,m.awayRank)}</div>`}
+function jcPlays(m){
+ if(!m.isJc){const pred=(m.scorePred||[]).map(s=>`<span class="scoreCap"><b>${esc(s.label)}</b><span>概率 ${pct(s.prob)}</span></span>`).join('');
+  return `<div class="refNote">参考盘无体彩比分/让球/总进球/半全场玩法，仅胜平负参考赔率，不可出票；比分玩法只在竞彩在售场次有。</div>${pred?`<div class="scoreTop"><span class="scoreTopLab">参考比分预测（模型估算·不可出票）</span>${pred}</div>`:''}`;}
+ let h='';
+ const hc=m.handicap||0, hlabel=hc>0?`主队受让${hc}球`:hc<0?`主队让${-hc}球`:'让球';
+ h+=playGrid(`让球胜平负（${hlabel}）`,['home','draw','away'].map(k=>cell(m,'rq',k,LBL[k])).join(''),'g3');
+ const so=m.scoreOdds||{};
+ if(Object.keys(so).length){
+  const grp=(name,keys)=>`<div class="note" style="margin:6px 0 3px">${name}</div><div class="grid g4">${keys.filter(k=>so[k]).map(k=>cell(m,'bf',k,k)).join('')}</div>`;
+  const keys=Object.keys(so);
+  h+=`<details class="play"${foldOpen(m,'bf')?' open':''}><summary onclick="toggleFold(this,'${m.id}','bf')">比分赔率（体彩）· 点开看全部${keys.length}项</summary>`
+   +grp('主胜比分',keys.filter(k=>k==='胜其它'||(k.includes(':')&&+k.split(':')[0]>+k.split(':')[1])))
+   +grp('平局比分',keys.filter(k=>k==='平其它'||(k.includes(':')&&k.split(':')[0]===k.split(':')[1])))
+   +grp('客胜比分',keys.filter(k=>k==='负其它'||(k.includes(':')&&+k.split(':')[0]<+k.split(':')[1])))
+   +'</details>';
+ }else h+=playGrid('比分赔率（体彩）',cell(m,'bf','','比分'),'g3');
+ h+=foldPlay(m,'jq','总进球数',['0','1','2','3','4','5','6','7'].map(k=>cell(m,'jq',k,k==='7'?'7球以上':k+'球')).join(''),'g8',8);
+ const HW={'3':'胜','1':'平','0':'负'};
+ h+=foldPlay(m,'bqc','半全场',['3-3','3-1','3-0','1-3','1-1','1-0','0-3','0-1','0-0'].map(k=>cell(m,'bqc',k,HW[k[0]]+HW[k[2]])).join(''),'g3',9);
+ return h;}
+function card(m){
+ const odds=['home','draw','away'].map(k=>`<div class="odd ${isSel(m.id,'spf',k)?'sel':''}" onclick="toggleSel('${m.id}','spf','${k}')"><span>${LBL[k]}</span><b>${m.odds?.[k]??'--'}</b><span>概率 ${pct(m.probs?.[k])}</span></div>`).join('');
+ const mp=m.modelProbs, be=m.modelBestEdge;
+ const shadow=mp?`<div class="shadow">天机模型：主胜 ${pct(mp.home)} 平 ${pct(mp.draw)} 客胜 ${pct(mp.away)}${be?` · 最高价值差 ${(be.edge*100).toFixed(1)}%（${be.label}）`:''}（天机验证中，不影响推荐）${m.signalText?`<br>公开信号：${esc(m.signalText)}（影子记录）`:''}</div>`:'';
+ const vt=(m.isJc?((m.valueTip?`<div class="valueTip ${esc(m.valueTip.kind)}">${esc(m.valueTip.text)}</div>`:'<div class="valueTip none">无胜平负盘·仅让球，价值差暂无</div>')+(m.rqValueTip?`<div class="valueTip ${m.rqValueTip.edge>-0.02?'candidate':'weak'}">${esc(m.rqValueTip.text)}</div>`:'')):'');
+ const scores=(m.scoreTop3||[]).map(s=>`<span class="scoreCap"><b>${esc(s.label)}</b><span>赔率 ${Number(s.odds).toFixed(2)}</span></span>`).join('');
+ return `<div class="card${m.isJc?'':' ref'}"><div class="meta"><span class="badge${m.isJc?' jc':''}">${esc(m.jcCode||'参考盘·不可出票')}</span><span>${esc(lzh(m.league))}</span><span>销售日 ${esc(m.dayKey||'')}</span><span>北京时间 ${esc((m.kickoff||'').slice(5))} 开赛</span>
+ ${m.buyEndTime?`<span>停售 ${esc(m.buyEndTime.slice(5,16))} · 倒计时 <span class="countdown" data-end="${esc(m.buyEndTime)}">--</span></span>`:''}
+ ${m.singleSpf?'<span>胜平负可单关</span>':''}${m.singleBf?'<span>比分可单关</span>':''}</div>
+ <div class="teams">${esc(tzh(m.home))} VS ${esc(tzh(m.away))}</div>
+ ${formHtml(m)}
+ <div class="play" style="border-top:0;padding-top:0"><h4>${m.isJc?'胜平负赔率（体彩）':'胜平负参考赔率（不可出票）'}</h4><div class="odds" style="margin:0">${odds}</div></div>
+ <div class="info"><span class="rating r-${esc(m.rating)}">${esc(m.rating)}</span> ${'★'.repeat(m.confidence||1)}${'☆'.repeat(5-(m.confidence||1))}
+ 主推 <b>${esc(m.pickLabel||'')}</b>${m.coverLabel?' · 防'+esc(m.coverLabel.replace('防','')):''}
+ ${m.payoutRate?' · 返还率 '+pct(m.payoutRate):''}${m.sourceAgree===false?' · 双源分歧':''}
+ ${scores?`<div class="scoreTop"><span class="scoreTopLab">比分前三</span>${scores}</div>`:''}</div>${jcPlays(m)}${(m.explain&&m.explain.length)?`<details class="explain"><summary>智能讲解：为什么主推${esc(m.pickLabel||'')}、要防什么</summary>${m.explain.map(e=>`<p>${esc(e)}</p>`).join('')}</details>`:''}${shadow}${vt}</div>`;}
+
+// ---- 今日主推票 / 稳胆榜（空间版元素）----
+function topPicks(n){return DATA.matches.filter(m=>m.isJc&&(day==='all'?m.dayKey===(DATA.saleDays?.[0]||DATA.today):m.dayKey===day)&&m.state==='pre')
+ .slice().sort((a,b)=>((b.isJc?1:0)-(a.isJc?1:0))||((b.confidence||0)-(a.confidence||0))||((b.probs?.[b.pick]||0)-(a.probs?.[a.pick]||0))||String(a.kickoff||'').localeCompare(String(b.kickoff||''))||String(a.id).localeCompare(String(b.id))).slice(0,n)}
+function renderHero(){const t=topPicks(5);if(!t.length){$('hero').innerHTML='';return}
+ const main=DATA.matches.find(m=>m.id===DATA.heroId&&m.isJc)||t[0];
+ $('hero').innerHTML=`<div class="card" style="background:linear-gradient(135deg,#0b5d3b,#12805c);color:#fff">
+ <div style="font-size:13px;opacity:.85">今日主推票</div>
+ <div class="teams" style="color:#fff">${esc(tzh(main.home))} VS ${esc(tzh(main.away))}</div>
+ <div style="font-size:14px;white-space:nowrap;margin-top:4px">推荐：${esc(main.pickLabel||'')}　赔率：${main.odds?.[main.pick]??'--'}　概率：${pct(main.probs?.[main.pick])}</div>
+ <div style="font-size:14px;white-space:nowrap;margin-top:2px">评级：${esc(main.rating)} ${'★'.repeat(main.confidence||1)}${'☆'.repeat(5-(main.confidence||1))}${main.coverLabel?'　防范：'+esc({'平':'平局','主':'主胜','客':'客胜'}[main.coverLabel.replace('防','')]||main.coverLabel.replace('防','')):''}</div>
+</div>
+ <div class="card"><b>稳胆榜</b><div class="note">按信心星与主推概率排序，竞彩在售优先；参考盘不可出票。</div>
+ ${t.map((m,i)=>`<div class="rankRow">
+ <div class="rankLeft" style="font-size:${(tzh(m.home).length+tzh(m.away).length)<=8?16:(tzh(m.home).length+tzh(m.away).length)<=10?14.5:(tzh(m.home).length+tzh(m.away).length)<=12?13.5:(tzh(m.home).length+tzh(m.away).length)<=14?12.5:12}px">${i+1}. <span class="rankTeam">${esc(tzh(m.home))}</span> VS <span class="rankTeam">${esc(tzh(m.away))}</span></div>
+ <div class="rankRight"><div class="rankLine"><span class="rankLab">推荐：</span><span class="rankVal">${esc(m.pickLabel||'')}</span></div>
+ <div class="rankLine"><span class="rankLab">赔率：</span><span class="rankVal">${m.odds?.[m.pick]??'--'}</span></div>
+ <div class="rankLine"><span class="rankLab">胜率：</span><span class="rankVal">${pct(m.probs?.[m.pick])}</span></div>
+ <div class="rankStars">${'★'.repeat(m.confidence||1)}${'☆'.repeat(5-(m.confidence||1))}</div></div></div>`).join('')}</div>${valueBoardHtml()}`;}
+function valueBoardHtml(){const vb=(DATA.valueBoard&&DATA.valueBoard.length)?DATA.valueBoard:DATA.matches.filter(m=>m.isJc&&m.state==='pre'&&m.modelBestEdge).sort((a,b)=>b.modelBestEdge.edge-a.modelBestEdge.edge).slice(0,3).map(m=>({home:m.home,away:m.away,label:m.modelBestEdge.label,odds:m.odds?.[m.modelBestEdge.key],edge:m.modelBestEdge.edge,confidence:m.confidence||1}));
+ const hasPos=vb.some(v=>v.edge>0);
+ const rows=vb.map((v,i)=>`<div class="rankRow"><div class="rankLeft" style="font-size:${(tzh(v.home).length+tzh(v.away).length)<=10?15:(tzh(v.home).length+tzh(v.away).length)<=13?13.5:12.5}px">${i+1}. <span class="rankTeam">${esc(tzh(v.home))}</span> VS <span class="rankTeam">${esc(tzh(v.away))}</span></div><div class="rankRight"><div class="rankLine"><span class="rankLab">方向：</span><span class="rankVal">${esc(v.label)}</span></div><div class="rankLine"><span class="rankLab">赔率：</span><span class="rankVal">${v.odds??'--'}</span></div><div class="rankLine"><span class="rankLab">价值差：</span><span class="rankVal">${v.edge>=0?'+':''}${(v.edge*100).toFixed(1)}%</span></div><div class="rankStars">${'★'.repeat(v.confidence||1)}${'☆'.repeat(5-(v.confidence||1))}</div></div></div>`).join('');
+ return `<div class="card"><b>价值榜</b><div class="note">按天机概率×赔率算价值差排序，只提示不改账本主推；${hasPos?'价值差为正才算候选。':'今日无正价值场次，观望为主，下表为最接近的场次。'}</div>${rows||'<div class="note">今日无正价值场次，观望为主。</div>'}</div>`;}
+let SHOW_N=40;
+function renderMatches(){renderDays();renderHero();renderLeagues();renderBottom();
+ const vs=visible();let html='',lastDay='';
+ for(const m of vs.slice(0,SHOW_N)){if(day==='all'&&m.dayKey!==lastDay){lastDay=m.dayKey;
+   html+=`<div class="dayHead">销售日 ${dayLabel(m.dayKey)}${(DATA.saleDays||[]).includes(m.dayKey)?' · 竞彩在售':''}</div>`}
+  html+=card(m)}
+ if(vs.length>SHOW_N)html+=`<div class="card" style="text-align:center"><button class="btn" onclick="SHOW_N+=60;renderMatches()">显示更多（已显示 ${SHOW_N} / 共 ${vs.length} 场）</button></div>`;
+ $('matchList').innerHTML=html||'<div class="card">暂无符合条件的场次</div>';tick();}
+function toggleSel(id,play,k){const s=slips[curSlip].sel;let v=selOf(id);
+ if(v&&v.play!==play){toast('同一场一张票只能选一种玩法，已用「'+PLAY[play]+'」替换「'+PLAY[v.play]+'」');v={play,keys:[k]}}
+ else if(!v){v={play,keys:[k]}}
+ else{const i=v.keys.indexOf(k);if(i>=0)v.keys.splice(i,1);else v.keys.push(k)}
+ if(v.keys.length)s[id]=v;else delete s[id];
+ renderMatches();renderSlip();}
+function tick(){document.querySelectorAll('.countdown').forEach(el=>{
+ if(!el.dataset.end)return;const end=new Date(el.dataset.end.replace(' ','T')+'+08:00'); let sec=Math.floor((end-Date.now())/1000);
+ if(sec<0){el.textContent='已停售';return}
+ const h=Math.floor(sec/3600),mi=Math.floor(sec%3600/60),s=sec%60;
+ el.textContent=(h?h+'小时':'')+mi+'分'+String(s).padStart(2,'0')+'秒';});
+document.querySelectorAll('[data-kick]').forEach(el=>{
+ if(!el.dataset.kick)return;const end=new Date(el.dataset.kick.replace(' ','T')+':00+08:00');let sec=Math.floor((end-Date.now())/1000);
+ if(sec<0){el.textContent='即将开赛';return}
+ const h=Math.floor(sec/3600),mi=Math.floor(sec%3600/60),s=sec%60;
+ el.textContent=(h?h+'小时':'')+mi+'分'+String(s).padStart(2,'0')+'秒';});}
+setInterval(tick,1000);
+// ---- 串单 ----
+function combos(arr,k){if(k===0)return[[]];if(arr.length<k)return[];
+ const [h,...t]=arr;return combos(t,k-1).map(c=>[h,...c]).concat(combos(t,k));}
+function renderSlip(){
+ $('slipTabs').innerHTML=slips.map((s,i)=>`<button class="${i===curSlip?'on':''}" onclick="curSlip=${i};renderSlip();renderMatches()">${esc(s.name)}</button>`).join('');
+ const sel=slips[curSlip].sel, legs=Object.keys(sel).map(id=>({m:DATA.matches.find(x=>x.id===id),v:selOf(id)})).filter(x=>x.m&&x.v);
+ $('slipList').innerHTML=legs.length?legs.map(({m,v})=>`<div class="card"><div class="teams" style="font-size:15px">${esc(m.jcCode||'参考盘·不可出票')} ${esc(tzh(m.home))} VS ${esc(tzh(m.away))}</div>
+ <div class="info">玩法：<b>${PLAY[v.play]}</b>${v.play==='rq'?'（'+(m.handicap<0?'主队让'+(-m.handicap)+'球':m.handicap>0?'主队受让'+m.handicap+'球':'')+'）':''} · 点选项可取消，回「今日推荐」可加选/换玩法</div>
+ <div>${v.keys.map(k=>`<span class="chip" onclick="toggleSel('${m.id}','${v.play}','${k}')">${esc(optLabel(v.play,k))} @ ${playOdds(m,v.play,k)??'--'} ×</span>`).join('')}</div></div>`).join('')
+ :'<div class="card">还没选场次，去「今日推荐」点任意玩法赔率加入：胜平负、让球、比分、总进球、半全场都能串。</div>';
+ const n=legs.length, box=$('slipCalc');
+ if(n<1){box.innerHTML='选好场次后这里算注数、组合赔率、最高奖金与理论命中率。';return}
+ const limit=Math.min(...legs.map(({v})=>v.play==='bf'?4:8));
+ const over=n>limit, eff=Math.min(n,limit);
+ const plays=[...new Set(legs.map(({v})=>PLAY[v.play]))].join('＋');
+ const opts=[]; for(let k=1;k<=eff;k++)opts.push({label:over?(n+'场选'+k+'串1'+(k<eff?'＋'+eff+'串1':'')):(n+'串'+(k===n?1:combos(legs.map((_,i)=>i),k).length+1)),ks:k<eff?[k,eff]:[eff]});
+ const full={label:(over?n+'场·':'')+eff+'串'+Array.from({length:eff-1},(_,i)=>combos(legs.map((_,j)=>j),i+2).length).reduce((a,b)=>a+b,0)+'（容错全包）',ks:Array.from({length:eff-1},(_,i)=>i+2)};
+ const allOpts=eff>=3?[...opts.slice(1),full]:opts;
+ box.innerHTML=`<div>串关方式：${plays}${legs.length>1&&new Set(legs.map(({v})=>v.play)).size>1?'（混合过关）':''} · 已选 ${n} 场 · 本票上限 ${limit} 串1${over?` · <b style="color:#c0392b">已超上限，请删减到 ${limit} 场以内才能出票</b>`:''}</div>
+ 过关方式 <select id="passType">${allOpts.map((o,i)=>`<option value="${i}">${o.label}</option>`).join('')}</select>
+ 总金额 <input id="stake" type="number" value="100" min="2"> 元 <span id="calcOut"></span>`;
+ const calc=()=>{const o=allOpts[+$('passType').value], stake=+$('stake').value||0;
+  let bets=0,maxPay=0,hitProb=0;
+  for(const k of o.ks)for(const sub of combos(legs.map((_,i)=>i),k)){
+   bets+=sub.reduce((a,i)=>a*legs[i].v.keys.length,1);
+   maxPay+=sub.reduce((a,i)=>a*Math.max(...legs[i].v.keys.map(key=>playOdds(legs[i].m,legs[i].v.play,key)||1)),1);}
+  // 理论命中率：按各玩法全部结果枚举（比分31项等），组合数过大时跳过
+  const outs=legs.map(({m,v})=>playOutcomes(m,v.play));
+  const scenarios=outs.reduce((a,x)=>a*Math.max(x.length,1),1);
+  if(scenarios<=300000){const idx=new Array(n).fill(0);
+   for(let s=0;s<scenarios;s++){let prob=1;const out=[];
+    for(let i=0;i<n;i++){out.push(outs[i][idx[i]]);prob*=playProb(legs[i].m,legs[i].v.play,outs[i][idx[i]])}
+    let win=false;
+    for(const k of o.ks)for(const sub of combos(legs.map((_,i)=>i),k))
+     if(sub.every(i=>legs[i].v.keys.includes(out[i])))win=true;
+    if(win)hitProb+=prob;
+    for(let i=n-1;i>=0;i--){idx[i]++;if(idx[i]<outs[i].length)break;idx[i]=0}}}
+  const per=bets?stake/bets:0;
+  $('calcOut').innerHTML=`<br>${n}场 · 共 <b>${bets}</b> 注 · 每注 ${per.toFixed(2)} 元 · 最高奖金约 <b>${(maxPay*per).toFixed(2)}</b> 元${scenarios<=300000?` · 理论命中率（至少中一注）约 <b>${pct(hitProb)}</b>`:' · 场次/选项太多，理论命中率略'}`;};
+ $('passType').onchange=calc;$('stake').oninput=calc;calc();}
+$('newSlip').onclick=()=>{slips.push({name:'串单'+(slips.length+1),sel:{}});curSlip=slips.length-1;renderSlip();renderMatches()};
+$('delSlip').onclick=()=>{if(slips.length>1){slips.splice(curSlip,1);curSlip=0;renderSlip();renderMatches()}};
+$('clearSlip').onclick=()=>{slips[curSlip].sel={};renderSlip();renderMatches()};
+// ---- 战绩 ----
+function renderRecord(){const rows=Array.isArray(DATA.ledger)?DATA.ledger:[];
+ const _ru=$('recordUpdated');if(_ru)_ru.textContent=rows.length?'':'战绩加载中，正在拉取最新账本…';
+ const agg=list=>{const done=list.filter(r=>r.result==='命中'||r.result==='未中');
+  const hits=done.filter(r=>r.result==='命中').length,ret=done.reduce((a,r)=>a+(+r.return||0),0);
+  return{total:list.length,settled:done.length,hits,pending:list.length-done.length,
+   hitRate:done.length?Math.round(hits/done.length*100)+'%':'--',
+   roi:done.length?((ret/(100*done.length)-1)*100).toFixed(1)+'%':'--',ret}};
+ const groups=['推荐','谨慎','观望'],all=agg(rows);
+ $('recordStats').innerHTML=groups.map(g=>{const a=agg(rows.filter(r=>r.group===g));
+  return `<div class="stat"><b>${a.total} 场</b><span>${g}组 · 已结算 ${a.settled} · 命中 ${a.hits} · 命中率 ${a.hitRate} · 回报率 ${a.roi}</span></div>`}).join('')
+  +`<div class="stat"><b>${all.total} 场</b><span>总账 · 已结算 ${all.settled} · 命中 ${all.hits} · 命中率 ${all.hitRate} · 投入 ${100*all.settled} · 返还 ${all.ret} · 回报率 ${all.roi}${all.pending?' · 未开赛 '+all.pending:''}</span></div>`;
+ const resHtml=r=>r.result==='命中'?'<span style="color:#0d7a4a;font-weight:700">命中</span>'
+  :r.result==='未中'?'<span style="color:#c0392b">未中</span>'
+  :r.result==='作废'?'<span>作废</span>':'<span>未开赛</span>';
+ $('recordTable').innerHTML='<tr><th>日期</th><th>编号</th><th>联赛</th><th>对阵</th><th>主推</th><th>SP</th><th>分组</th><th>比分</th><th>结果</th><th>返还</th></tr>'
+  +(rows.length?rows.map(r=>`<tr><td>${esc(String(r.saleDay||'').slice(5))}</td><td>${esc(r.code||'')}</td><td>${esc(r.league||'')}</td><td>${esc(r.match||'')}</td><td>${esc(r.pick||'')}</td><td>${r.sp??''}</td><td>${esc(r.group||'')}</td><td>${esc(r.score||'—')}</td><td>${resHtml(r)}</td><td>${r.return==null?'—':r.return}</td></tr>`).join(''):'<tr><td colspan="10">加载中…</td></tr>');}
+renderRecord();
+// ---- 赔率变化 ----
+function renderMove(){const ms=DATA.matches.filter(m=>m.isJc&&m.probs&&m.refProbs&&m.refProbs.home!=null).slice(0,12);
+ $('moveList').innerHTML=ms.map(m=>{const pts=['home','draw','away'].map(k=>{
+   const a=m.refProbs[k]*100,b=m.probs[k]*100;
+   return `<div class="spark"><span style="width:38px">${LBL[k]}</span>
+   <svg width="120" height="26"><polyline points="4,${24-a*0.22} 116,${24-b*0.22}" fill="none" stroke="#0d7a4a" stroke-width="2"/>
+   <circle cx="4" cy="${24-a*0.22}" r="3" fill="#8a97a3"/><circle cx="116" cy="${24-b*0.22}" r="3" fill="#0d7a4a"/></svg>
+   <span class="note">参考 ${pct(m.refProbs[k])} → 竞彩 ${pct(m.probs[k])}</span></div>`}).join('');
+  return `<div class="card"><div class="teams" style="font-size:15px">${esc(tzh(m.home))} VS ${esc(tzh(m.away))}</div>${pts}</div>`}).join('')
+  ||'<div class="card">暂无可对比场次</div>';}
+
+// ---- 直播 ----
+const EVZH={'Goal':'进球','Penalty - Scored':'点球进球','Penalty':'点球','Own Goal':'乌龙球','Yellow Card':'黄牌','Red Card':'红牌','Second Yellow Card':'两黄变红','Substitution':'换人','Kickoff':'开球','Halftime':'中场','Full Time':'完场','VAR':'视频裁判'};
+function evLabel(e){if(e.scoring)return e.penalty?'点球进球':e.ownGoal?'乌龙球':'进球';
+ if(e.red)return'红牌';if(e.yellow)return'黄牌';return EVZH[e.type]||e.type||'事件'}
+function statNum(m,side,k){const v=m.liveStats?.[side]?.[k];const n=parseFloat(v);return isNaN(n)?null:n}
+function statBars(m){const rows=[['控球率','possessionPct','%'],['射门','totalShots',''],['射正','shotsOnTarget',''],['角球','wonCorners',''],['犯规','foulsCommitted','']];
+ let h='';for(const[lab,k,suf]of rows){const a=statNum(m,'home',k),b=statNum(m,'away',k);
+  if(a==null&&b==null)continue;const t=(a||0)+(b||0)||1;
+  h+=`<div class="statBar"><span class="v">${a??'--'}${suf}</span><span class="bar r"><i style="width:${(a||0)/t*100}%"></i></span><span class="lab">${lab}</span><span class="bar"><i style="width:${(b||0)/t*100}%"></i></span><span class="v">${b??'--'}${suf}</span></div>`}
+ return h}
+function liveCard(m){const st=m.state||'pre';
+ const kw=encodeURIComponent(tzh(m.home)+' '+tzh(m.away)+' 直播');
+ const badge=st==='in'?`<span class="liveBadge">直播中 ${esc(m.clock||'')}</span>`
+  :st==='post'?`<span class="liveBadge fin">${esc(m.statusDetail||'已完场')}</span>`
+  :`<span class="liveBadge pre">未开赛</span>`;
+ let hp=statNum(m,'home','possessionPct');if(hp!=null&&(hp<=0||hp>=100))hp=null;
+ const hasSand=st!=='pre'||statsHas(m.liveStats)||(m.liveEvents||[]).length>0;
+ const shotSvg=(m.shots&&m.shots.length)?`<svg class="shotSvg" viewBox="0 0 100 100" preserveAspectRatio="none">${m.shots.map(sh=>{const mir=sh.side==='away';const x1=mir?100-sh.x:sh.x,x2=mir?100-sh.x2:sh.x2;const col=sh.goal?'#ffd54f':mir?'#ff9e57':'#ffffff';return `<line x1="${x1}" y1="${sh.y}" x2="${x2}" y2="${sh.y2}" stroke="${col}" stroke-width="${sh.goal?1.6:0.8}" opacity="${sh.goal?1:0.65}"><title>${esc(sh.clock)} ${sh.side==='home'?esc(tzh(m.home)):esc(tzh(m.away))} ${sh.goal?'进球':'射门'}轨迹</title></line><circle cx="${x1}" cy="${sh.y}" r="${sh.goal?1.6:1}" fill="${col}"/>`}).join('')}</svg>`:'';
+ const pitch=hasSand?`<div class="pitch" style="--hp:${hp==null?50:hp}%"><span class="boxL"></span><span class="boxR"></span>${shotSvg}
+  <span class="pLab" style="left:10px">${esc(tzh(m.home))}${hp==null?'':' 控球'+hp+'%'}</span>
+  <span class="pLab" style="right:10px">${esc(tzh(m.away))}${hp==null?'':' 控球'+(100-hp).toFixed(1)+'%'}</span></div>`:'';
+ const evs=(m.liveEvents||[]).filter(e=>e.scoring||e.yellow||e.red);
+ const marks=evs.map(e=>{const min=parseInt(e.clock)||0;const left=Math.min(98,Math.max(2,min/95*100));
+  return `<span class="mk" style="left:${left}%" title="${esc(e.clock)} ${evLabel(e)}">${e.scoring?'⚽':e.red?'🟥':'🟨'}</span>`}).join('');
+ const evHtml=st==='pre'?'':(evs.length?`<div class="tline">${marks}</div><div class="evList">${evs.map(e=>`${esc(e.clock)} ${e.scoring?'⚽':e.red?'🟥':'🟨'} ${evLabel(e)} · ${esc(e.side==='home'?tzh(m.home):e.side==='away'?tzh(m.away):'')}${e.players&&e.players.length?' · '+esc(e.players.join('、')):''}`).join('<br>')}</div>`
+  :'<div class="note">暂无进球/红黄牌事件数据</div>');
+ const when=st==='pre'?`<div class="info">北京时间 ${esc((m.kickoff||'').slice(5))} 开赛 · 倒计时 <span class="countdown" data-kick="${esc(m.kickoff||'')}">--</span></div>`:'';
+ const score=st==='pre'?'':`<div class="liveScore">${esc(m.homeScore??0)} : ${esc(m.awayScore??0)}</div>`;
+ return `<div class="card"><div class="meta"><span>${esc(lzh(m.league))}</span>${badge}<span>${m.isJc?'竞彩在售':'参考场次'}</span></div>
+ <div class="teams" style="text-align:center">${esc(tzh(m.home))} VS ${esc(tzh(m.away))}</div>${score}${when}${pitch}${(m.shots&&m.shots.length)?'<div class="note">重点时刻轨迹：箭头线为射门起点→落点（真实坐标），黄线进球、白线主队射门、橙线客队射门，点线可看分钟。</div>':''}${hasSand?statBars(m):''}${evHtml}</div>`}
+// 沙盘只增不减：新数据为空/为0/状态倒退时保留旧统计、事件、比分
+const LIVE_KEEP={};const ST_RANK={pre:0,in:1,post:2};let LIVE_AUTH={},LIVE_AT='';
+function statsHas(st){if(!st)return false;for(const side of['home','away']){const o=st[side]||{};
+ for(const k in o){const n=parseFloat(o[k]);if(!isNaN(n)&&n>0)return true}}return false}
+function mergeStats(oldSt,newSt){if(!statsHas(newSt))return oldSt||newSt||{};
+ if(!statsHas(oldSt))return newSt;const out={home:{...(oldSt.home||{})},away:{...(oldSt.away||{})}};
+ for(const side of['home','away']){for(const k in (newSt[side]||{})){const nv=parseFloat(newSt[side][k]);
+  const ov=parseFloat(out[side][k]);
+  if(isNaN(nv))continue;
+  if(k==='possessionPct'){if(nv>0&&nv<100)out[side][k]=newSt[side][k];continue}
+  if(isNaN(ov)||nv>=ov)out[side][k]=newSt[side][k];}}
+ return out}
+function keepLive(m){if(!m||!m.espnId)return;const k=LIVE_KEEP[m.espnId]||(LIVE_KEEP[m.espnId]={});
+ k.liveStats=mergeStats(k.liveStats,m.liveStats);
+ if((m.liveEvents||[]).length>=(k.liveEvents||[]).length)k.liveEvents=m.liveEvents||[];if((m.shots||[]).length>=(k.shots||[]).length)k.shots=m.shots||[];
+ if((ST_RANK[m.state]??0)>=(ST_RANK[k.state]??0)){k.state=m.state;k.clock=m.clock;k.statusDetail=m.statusDetail}
+ for(const f of['homeScore','awayScore']){const n=parseFloat(m[f]);
+  if(!isNaN(n)&&(k[f]==null||n>=parseFloat(k[f])))k[f]=m[f]}}
+function applyKeep(m){if(!m||!m.espnId)return m;keepLive(m);const k=LIVE_KEEP[m.espnId];
+ m.liveStats=mergeStats(m.liveStats,k.liveStats);
+ if((k.liveEvents||[]).length>(m.liveEvents||[]).length)m.liveEvents=k.liveEvents;if((k.shots||[]).length>(m.shots||[]).length)m.shots=k.shots;
+ if((ST_RANK[k.state]??0)>(ST_RANK[m.state]??0)){m.state=k.state;m.clock=k.clock;m.statusDetail=k.statusDetail}
+ for(const f of['homeScore','awayScore'])if(k[f]!=null&&(m[f]==null||parseFloat(k[f])>parseFloat(m[f])))m[f]=k[f];
+ keepLive(m);return m}
+function mergeLiveEvent(m,e){if(!e)return m;
+ const cand={...m,...e};cand.liveStats=mergeStats(m.liveStats,e.liveStats);
+ cand.liveEvents=(e.liveEvents||[]).length>=(m.liveEvents||[]).length?(e.liveEvents||[]):(m.liveEvents||[]);cand.shots=(e.shots||[]).length>=(m.shots||[]).length?(e.shots||[]):(m.shots||[]);
+ if((ST_RANK[e.state]??0)<(ST_RANK[m.state]??0)){cand.state=m.state;cand.clock=m.clock;cand.statusDetail=m.statusDetail}
+ for(const f of['homeScore','awayScore'])if(m[f]!=null&&parseFloat(m[f])>parseFloat(e[f]??-1))cand[f]=m[f];
+ Object.assign(m,cand);return applyKeep(m)}
+function authoritative(m){const e=m.espnId&&LIVE_AUTH[m.espnId];if(!e)return applyKeep(m);
+ const out={...m,...e,isJc:m.isJc,jcCode:m.jcCode};
+ if(!statsHas(e.liveStats)&&statsHas(m.liveStats))out.liveStats=m.liveStats;
+ if(!(e.liveEvents||[]).length&&(m.liveEvents||[]).length)out.liveEvents=m.liveEvents;
+ if(!(e.shots||[]).length&&(m.shots||[]).length)out.shots=m.shots;
+ keepLive(out);return out}
+function renderLive(){const ms=(DATA.matches||[]).filter(m=>m.isJc).map(m=>authoritative(m));
+ const live=ms.filter(m=>m.state==='in');
+ const fin=ms.filter(m=>m.state==='post').slice(-8).reverse();
+ const soon=ms.filter(m=>m.state==='pre')
+  .sort((a,b)=>String(a.kickoff).localeCompare(String(b.kickoff))).slice(0,12);
+ let h='';
+ if(live.length)h+='<div class="dayHead">正在直播</div>'+live.map(liveCard).join('');
+ else h+='<div class="card">当前没有进行中的比赛，下面是今日赛程，开赛后这里自动变成直播沙盘。</div>';
+ if(soon.length)h+='<div class="dayHead">今日赛程</div>'+soon.map(liveCard).join('');
+ if(fin.length)h+='<div class="dayHead">已完场</div>'+fin.map(liveCard).join('');
+ $('liveList').innerHTML=(LIVE_AT?'<div class="note" style="text-align:right">直播数据更新 '+esc(LIVE_AT)+' · 每20秒刷新</div>':'')+h;tick();}
+let LIVE_LOADING=false;
+async function refreshLive(){if(LIVE_LOADING)return;LIVE_LOADING=true;
+ try{const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),20000);
+  const r=await fetch('/api/live?t='+Date.now(),{signal:ctl.signal,cache:'no-store'});clearTimeout(timer);
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  const d=await r.json();
+  if(!d||!Array.isArray(d.events)||!d.events.length)throw new Error('空直播数据');
+  LIVE_AUTH={};d.events.forEach(e=>{LIVE_AUTH[e.espnId]=e;keepLive(e)});LIVE_AT=d.fetchedAt||'';
+  if($('p-live').classList.contains('on'))renderLive();
+ }catch(e){setTimeout(()=>{if($('p-live').classList.contains('on'))refreshLive()},5000)}
+ finally{LIVE_LOADING=false}}
+setInterval(()=>{if($('p-live').classList.contains('on'))refreshLive()},20000);
+// ---- 数据加载（自动重试，失败保留旧数据不清空）----
+let LOAD_OK=false,LOADING=false;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function loadData(){if(LOADING)return;LOADING=true;
+ try{let lastErr=null;
+  for(let attempt=0;attempt<6;attempt++){
+   try{const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),20000);
+    const r=await fetch('/api/panel?t='+Date.now(),{signal:ctl.signal,cache:'no-store'});clearTimeout(timer);
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const d=await r.json();
+    if(!d||!Array.isArray(d.matches)||(!d.matches.length&&d.lastError))throw new Error(d&&d.lastError||'空数据');
+    (DATA.matches||[]).forEach(keepLive);
+    DATA=d;(DATA.matches||[]).forEach(applyKeep);LOAD_OK=true;
+    const _fa=$('fetchedAt');if(_fa)_fa.textContent=DATA.fetchedAt?('数据更新 '+DATA.fetchedAt):'';
+    renderMatches();renderSlip();renderMove();renderLive();renderRecord();return;
+   }catch(e){lastErr=e;if(attempt<5)await sleep([1000,2000,3000,5000,8000][attempt]);}
+  }
+  throw lastErr||new Error('加载失败');
+ }catch(e){
+  if(!LOAD_OK){$('matchList').innerHTML='<div class="card">数据加载中，自动重试中…<br><br><button class="btn" onclick="loadData()">立即重试</button></div>';}
+  setTimeout(loadData,10000);
+ }finally{LOADING=false;}}
+$('fbClose').onclick=()=>{$('fbModal').style.display='none'};
+$('fbModal').addEventListener('click',e=>{if(e.target.id==='fbModal')$('fbModal').style.display='none'});
+$('fbBtn').onclick=async()=>{
+ const text=$('fbText').value.trim(),contact=$('fbContact').value.trim(),msg=$('fbMsg');
+ if(text.length<2){msg.textContent='先写两句建议再提交';return}
+ msg.textContent='提交中…';$('fbBtn').disabled=true;
+ try{
+ const r=await fetch('/api/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,contact})});
+ const d=await r.json();if(!r.ok)throw new Error(d.error||'提交失败');
+ $('fbText').value='';msg.textContent='';$('fbModal').style.display='flex';
+ }catch(e){msg.textContent=e.message||'提交失败，请稍后再试'}
+ $('fbBtn').disabled=false;
+};
+loadData();setInterval(loadData,5*60*1000);
+setInterval(()=>{if($('p-record').classList.contains('on'))loadData()},60000);
+</script></body></html>"""
+
+
+def main():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if STORE.age() is None or STORE.age() > STALE_SEC:
+        STORE.refresh()
+    threading.Thread(target=auto_refresh_loop, daemon=True).start()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print("football-panel listening on %s:%d" % (HOST, PORT), flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

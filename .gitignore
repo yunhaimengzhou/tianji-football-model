@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Runtime data & large datasets
+data/
+training/data/
+training/data_v2/
+training/data_old/
+training/extra/
+*.csv
+*.jsonl
+*.jsonl.*
+*.sqlite
+*.db
+cache.json
+ledger.json
+hero_pin.json
+feedback_files/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.tmp

@@ -1,0 +1,4 @@
+# Offline training & backtesting scripts only (training/*.py)
+# Note: panel_server.py uses Python 3 standard library only (zero external dependencies).
+numpy>=1.24.0
+pandas>=2.0.0
