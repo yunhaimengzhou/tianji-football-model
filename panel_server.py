@@ -625,6 +625,7 @@ def shadow_probs(m):
         m["modelBestEdge"] = None
         m["valueTip"] = None
         m["modelProbsV4"] = None
+        m["modelProbsV4Version"] = None
         return
     first = FIRST_PROBS.get(m.get("id"))
     has_move = 1.0 if first else 0.0
@@ -690,45 +691,57 @@ def shadow_probs(m):
 # 天机 v4 临场版影子（2026-12-20批准进影子并行记录，不展示、不改主推/星级/价值差/账本）。
 # 训练口径：p=收盘去水(乘法还原)、move=open->close；线上最接近口径：p=当前SP加法去水、
 # move=当前去水-首次快照去水。差异如实记录，影子样本结算时按此口径评估。
-V4_CLOSE_MODEL = {'coef': {'grp_americas': [0.0, 0.0, 0.0],
+# 天机 v4b 临场版影子（2026-12-21重训：真实收盘赔率加法去水为基准，修复旧v4乘法训练/
+# 加法推理双重锐化；不展示、不改主推/星级/价值差/账本）。相对纯加法去水无已证明增量
+# （CI含零），影子以 v4b-additive-20261221 标记重新起算，旧影子记录不混池。
+V4_SHADOW_VERSION = "v4b-additive-20261221"
+V4_CLOSE_MODEL = {'base': 'log(真实收盘赔率加法去水概率)',
+ 'coef': {'grp_americas': [0.0, 0.0, 0.0],
           'grp_asia': [0.0, 0.0, 0.0],
-          'grp_eu_other': [0.000298, 0.003564, -0.003862],
-          'grp_eu_second': [0.021494, -0.014889, -0.006605],
+          'grp_eu_other': [-0.00203158, 0.00193438, 9.72e-05],
+          'grp_eu_second': [0.00367836, -0.00219523, -0.00148313],
           'has_move': [0.0, 0.0, 0.0],
-          'moveA': [-0.003605, -0.001517, 0.005122],
-          'moveD': [0.00562, -0.005065, -0.000554],
-          'moveH': [0.001121, 0.003311, -0.004432],
-          'pA': [-0.012716, -0.005936, 0.018653],
-          'pD': [-0.021618, 0.023832, -0.002214],
-          'pH': [0.017791, -0.001464, -0.016327],
-          'p_diff': [0.015534, 0.002082, -0.017616],
-          'payout_clip': [0.000471, -0.001276, 0.000805]},
+          'moveA': [-0.00092923, -0.00124202, 0.00217125],
+          'moveD': [0.00015013, 0.00014823, -0.00029836],
+          'moveH': [0.0007852, 0.0010695, -0.0018547],
+          'pA': [-0.00265657, -0.0005394, 0.00319597],
+          'pD': [-0.00261938, 0.00324792, -0.00062854],
+          'pH': [0.00316966, -0.00044231, -0.00272735],
+          'p_diff': [0.00295552, 2.564e-05, -0.00298117],
+          'payout_clip': [-0.00060844, -0.00011878, 0.00072722]},
+ 'feature_formulas': {'grp_*': '按 league_group_mapping one-hot；top5 与未映射联赛四组全 0',
+                      'has_move': '有开盘快照=1，否则 move 置 0 且 has_move=0（系数为 0，不影响输出）',
+                      'moveH/moveD/moveA': '当前加法去水概率 - 开盘(首个快照)加法去水概率',
+                      'pH/pD/pA': '当前赔率加法去水: inv=1/odds; s=sum(inv); p_i=max(0.005, inv_i-(s-1)/3) '
+                                  '后归一',
+                      'p_diff': 'pH-pA',
+                      'payout_clip': 'clip(1/s, 0.90, 0.96)，s 为当前赔率倒数和'},
  'feature_mean': {'grp_americas': 0.0,
                   'grp_asia': 0.0,
-                  'grp_eu_other': 0.195011,
-                  'grp_eu_second': 0.572331,
+                  'grp_eu_other': 0.19501118,
+                  'grp_eu_second': 0.57233084,
                   'has_move': 1.0,
-                  'moveA': -0.000578,
-                  'moveD': 0.001164,
-                  'moveH': -0.000586,
-                  'pA': 0.311126,
-                  'pD': 0.26119,
-                  'pH': 0.427684,
-                  'p_diff': 0.116558,
-                  'payout_clip': 0.938268},
+                  'moveA': -0.00057234,
+                  'moveD': 0.00135014,
+                  'moveH': -0.0007778,
+                  'pA': 0.3097158,
+                  'pD': 0.25660515,
+                  'pH': 0.43367905,
+                  'p_diff': 0.12396325,
+                  'payout_clip': 0.93959181},
  'feature_std': {'grp_americas': 1.0,
                  'grp_asia': 1.0,
-                 'grp_eu_other': 0.396209,
-                 'grp_eu_second': 0.494741,
+                 'grp_eu_other': 0.39620931,
+                 'grp_eu_second': 0.49474059,
                  'has_move': 1.0,
-                 'moveA': 0.02722,
-                 'moveD': 0.011475,
-                 'moveH': 0.030025,
-                 'pA': 0.140858,
-                 'pD': 0.0446,
-                 'pH': 0.154874,
-                 'p_diff': 0.292685,
-                 'payout_clip': 0.012727},
+                 'moveA': 0.02900354,
+                 'moveD': 0.01220222,
+                 'moveH': 0.0319908,
+                 'pA': 0.14953687,
+                 'pD': 0.04721613,
+                 'pH': 0.16434985,
+                 'p_diff': 0.31066852,
+                 'payout_clip': 0.01260714},
  'features': ['pH',
               'pD',
               'pA',
@@ -742,13 +755,53 @@ V4_CLOSE_MODEL = {'coef': {'grp_americas': [0.0, 0.0, 0.0],
               'moveD',
               'moveA',
               'has_move'],
- 'intercept': [0.008887, 0.01076, -0.019646]}
+ 'intercept': [-0.00972076, 0.01822827, -0.00850751],
+ 'lambda': 1.0,
+ 'league_group_mapping': {'grp_americas': ['ARG', 'BRA', 'MEX', 'USA'],
+                          'grp_asia': ['CHN', 'JPN'],
+                          'grp_eu_other': ['N1',
+                                           'B1',
+                                           'P1',
+                                           'T1',
+                                           'G1',
+                                           'AUT',
+                                           'BEL',
+                                           'DNK',
+                                           'FIN',
+                                           'GRC',
+                                           'IRL',
+                                           'NOR',
+                                           'POL',
+                                           'ROU',
+                                           'RUS',
+                                           'SWE',
+                                           'SWZ',
+                                           'TUR'],
+                          'grp_eu_second': ['E1',
+                                            'E2',
+                                            'E3',
+                                            'EC',
+                                            'SC0',
+                                            'SC1',
+                                            'SC2',
+                                            'SC3',
+                                            'D2',
+                                            'I2',
+                                            'SP2',
+                                            'F2'],
+                          'top5(基线,四组全0)': ['E0', 'SP1', 'D1', 'I1', 'F1']},
+ 'notes': 'grp_americas/grp_asia 在训练子集恒为 0、系数恒为 0，这类联赛等同 top5 基线组；has_move 训练子集恒为 1、系数恒为 0。',
+ 'payout_clip': [0.9, 0.96],
+ 'predict_formula': 'z_i=(x_i-feature_mean_i)/feature_std_i; logits=log(p)+intercept+sum_i '
+                    'z_i*coef_i; p_out=softmax(logits)',
+ 'train_n': 56366}
 
 def v4_close_probs(m):
     """v4临场版三向概率，只写 m['modelProbsV4'] 供快照/信号日志影子对比。"""
     probs, odds = m.get("probs") or {}, m.get("odds") or {}
     if len(probs) < 3 or not all(odds.get(k) for k in ("home", "draw", "away")):
         m["modelProbsV4"] = None
+        m["modelProbsV4Version"] = None
         return
     first = FIRST_PROBS.get(m.get("id"))
     league = m.get("league") or ""
@@ -777,19 +830,24 @@ def v4_close_probs(m):
     exps = [math.exp(v - mx) for v in logits]
     tot = sum(exps)
     m["modelProbsV4"] = {k: round(exps[i] / tot, 4) for i, k in enumerate(keys)}
+    m["modelProbsV4Version"] = V4_SHADOW_VERSION
 
 
 DRAW_GUARD_THRESHOLD = 0.28  # 防平提示阈值：模型平局概率>=28%才标（2026-12-20）
 
 def _draw_guard(m):
-    """防平影子标记：平局概率/平SP/是否触发。不改主推/星级/账本。"""
+    """防平影子标记：双记模型/去水平局概率、平SP/是否触发。不改主推/星级/账本。
+    展示口径暂不变（仍按 modelProbs 触发），双记供攒样本后比较哪种触发更准。"""
     mp = m.get("modelProbs") or {}
     dp = mp.get("draw")
+    devig_dp = (m.get("probs") or {}).get("draw")
     dsp = (m.get("odds") or {}).get("draw")
-    if dp is None:
+    if dp is None and devig_dp is None:
         return None
-    return {"drawProb": dp, "drawSp": dsp,
-            "triggered": bool(dp >= DRAW_GUARD_THRESHOLD and dsp)}
+    return {"drawProb": dp, "drawProbModel": dp, "drawProbDevig": devig_dp,
+            "drawSp": dsp,
+            "triggered": bool(dp is not None and dp >= DRAW_GUARD_THRESHOLD and dsp),
+            "triggeredDevig": bool(devig_dp is not None and devig_dp >= DRAW_GUARD_THRESHOLD and dsp)}
 def append_snapshots(data):
     """把竞彩在售场次快照追加到 snapshots.jsonl。失败不拖垮面板。"""
     try:
@@ -821,7 +879,7 @@ def append_snapshots(data):
                 "modelProbs": m.get("modelProbs"),
                 "modelProbsRaw": m.get("modelProbsRaw"),
                 "modelEdge": m.get("modelEdge"), "drawGuard": _draw_guard(m),
-                "modelProbsV4": m.get("modelProbsV4"),
+                "modelProbsV4": m.get("modelProbsV4"), "modelProbsV4Version": m.get("modelProbsV4Version"),
                 "state": m.get("state"),
                 "homeScore": m.get("homeScore"), "awayScore": m.get("awayScore"),
             })
@@ -1168,6 +1226,8 @@ def _fd_odds(m):
         if _match(_fd_norm(r["HomeTeam"]), home) and _match(_fd_norm(r["AwayTeam"]), away):
             try:
                 dd, mm, yy = str(r.get("Date") or "").split("/")
+                if len(yy) == 2:
+                    yy = "20" + yy  # football-data 日期常为 DD/MM/YY 两位年份
                 rdate = "%s-%s-%s" % (yy, mm, dd)
             except Exception:
                 rdate = ""
@@ -1185,16 +1245,18 @@ def _fd_odds(m):
         out = {}
         for k, key in zip(("home", "draw", "away"), keys):
             try:
-                out[k] = float(r[key])
+                v = float(r[key])
             except Exception:
                 return None
+            if not v > 1.0:
+                return None
+            out[k] = v
         return out
     avg = _o("AvgH", "AvgD", "AvgA")
     ext_probs = None
     if avg:
-        raw = {k: 1.0 / v for k, v in avg.items()}
-        excess = sum(raw.values()) - 1.0
-        ext_probs = {k: round(v - excess / 3.0, 4) for k, v in raw.items()}
+        _ep, _ = devig(avg)  # 复用统一去水（截断+归一化），避免极端冷门负概率
+        ext_probs = {k: round(v, 4) for k, v in _ep.items()} or None
     probs = m.get("probs") or {}
     diff = None
     if ext_probs and len(probs) == 3:
@@ -1255,8 +1317,8 @@ def _xg_tables():
             return None
     teams, referees = {}, {}
     for r in rows:
-        if not r.get("HomeTeam") or _num(r, "HxG") is None or _num(r, "AxG") is None:
-            continue
+        if not r.get("HomeTeam") or not r.get("AwayTeam"):
+            continue  # xG 缺失也保留行：射门/射正/裁判牌照记，xgf/xga 为可选字段
         for side, opp in (("Home", "Away"), ("Away", "Home")):
             name = r[side + "Team"]
             teams.setdefault(_fd_norm(name), []).append({
@@ -1315,8 +1377,9 @@ def _xg_form(m, referee_name=None):
                          "redPerMatch": round(sum(x["red"] for x in seq) / len(seq), 3),
                          "foulsPerMatch": round(sum(x["fouls"] for x in seq) / len(seq), 1)}
     edge = exp_home = exp_away = None
-    if home and away:
-        # 预期进球：主队进攻xG与客队防守xGA取平均，反之亦然（影子特征）
+    if home and away and None not in (home.get("xgfLast5"), away.get("xgaLast5"),
+                                      away.get("xgfLast5"), home.get("xgaLast5")):
+        # 预期进球：主队进攻xG与客队防守xGA取平均，反之亦然（影子特征，缺xG时为None）
         exp_home = round((home["xgfLast5"] + away["xgaLast5"]) / 2, 3)
         exp_away = round((away["xgfLast5"] + home["xgaLast5"]) / 2, 3)
         edge = round(exp_home - exp_away, 3)
@@ -1615,7 +1678,7 @@ def append_signals(data):
                 "kickoff": m.get("kickoff"), "probs": m.get("probs"),
                 "modelProbs": m.get("modelProbs"),
                 "modelProbsRaw": m.get("modelProbsRaw"), "pick": m.get("pick"),
-                "rating": m.get("rating"), "signals": m.get("signals"), "drawGuard": _draw_guard(m), "modelProbsV4": m.get("modelProbsV4"),
+                "rating": m.get("rating"), "signals": m.get("signals"), "drawGuard": _draw_guard(m), "modelProbsV4": m.get("modelProbsV4"), "modelProbsV4Version": m.get("modelProbsV4Version"),
                 "state": m.get("state"), "homeScore": m.get("homeScore"),
                 "awayScore": m.get("awayScore")})
         if rows:
@@ -2253,7 +2316,7 @@ class PanelStore:
             _ms=[]
             for _m in data.get("matches",[]):
                 _m=dict(_m)
-                _m.pop("signals",None); _m.pop("modelEdge",None); _m.pop("modelProbsV4",None)
+                _m.pop("signals",None); _m.pop("modelEdge",None); _m.pop("modelProbsV4",None); _m.pop("modelProbsV4Version",None)
                 _m.pop("venueCity",None); _m.pop("venueCountry",None)
                 if not _m.get("isJc"):
                     _m.pop("valueTip",None)
@@ -2261,7 +2324,7 @@ class PanelStore:
                     if _m.get("explain"): _m["explain"]=_m["explain"][:2]
                 _ms.append({k:v for k,v in _m.items() if v not in (None,"",[],{}) or k in ("odds","probs")})
             data["matches"]=_ms
-            data["panelVersion"] = "2026-12-21-oss2"
+            data["panelVersion"] = "2026-12-21-oss3"
             data["lastError"] = self.last_error
             data["refreshing"] = self.refreshing
             data["ageSec"] = int(self.age() or 0)

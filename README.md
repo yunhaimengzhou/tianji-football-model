@@ -16,7 +16,7 @@
    - 3 项盘采用加法去水修正热门-冷门偏差（FLB），多项盘（比分/总进球/半全场）采用乘法归一避免地板失真；纯模型概率（`modelProbsRaw`）与信号修正并行留档，不改写主推星级与评级。
    - 后台影子数据源共 12 个：竞彩 SP 五玩法、ESPN 参考盘、ESPN 近况排名积分榜、ESPN 首发伤停阵型、ESPN 新闻舆情、ESPN 直播比分事件轨迹、Open-Meteo 天气、赔率异动快照自采、同奖组合历史表、ESPN 球队技术统计、football-data.co.uk 外盘共识赔率（`extOdds`，竞彩与外盘错位）、football-data.co.uk 本赛季逐场 xG/射门/裁判滚动特征（`xgForm`）。新源只进后台影子记录，不改主推与账本。
    - 防平提示：模型平局概率 ≥28% 的竞彩卡片标注「防平」（保险提示，不是价值信号），触发情况以 `drawGuard` 影子记录。
-   - v4 临场版影子：`modelProbsV4` 与现模型同场并行落快照/信号日志，面板不展示、不改主推，待真实样本验证后再评估。
+   - v4b 临场版影子（2026-12-21 加法基准重训）：`modelProbsV4` + `modelProbsV4Version=v4b-additive-20261221` 与现模型同场并行落快照/信号日志，面板不展示、不改主推。旧 v4 乘法基准口径错配已更正（见下），影子重新起算、旧记录不混池。
 
 ---
 
@@ -30,8 +30,10 @@
 | v3 D 层（+ 战意 / 连客） | 0.9989 | 0.5966 | 51.2% | -5.2% |
 | 纯泊松进球模型 | 1.0468 | 0.6292 | 47.3% | -7.2% |
 | v3 集成（含开→收盘变化*） | 0.9968 | 0.5953 | 51.4% | -4.5% |
-| v4 临场版（2023–2026 滚动原点，清洗后） | 0.9929 | — | — | 不报（无收盘赔率结算口径） |
-| 收盘去水基线（同子集） | 0.9936 | — | — | — |
+| 旧 v4 临场版（乘法基准，已更正） | 0.9929 | — | — | 不报 |
+| 收盘乘法去水基线（同子集） | 0.9936 | — | — | — |
+| 0 参数收盘加法去水（同子集） | 0.9927 | — | — | — |
+| v4b 加法基准重训（2023–2026 滚动原点） | 0.9926 | — | — | 不报 |
 
 > **重要方法论警示**：  
 > - `*` v3 中 `open→close` 赔率变化层若按开盘价结算存在前瞻时序陷阱，按收盘价近似结算后正 ROI 消失（详见 [docs/backtest_report.md](docs/backtest_report.md)）。  
@@ -53,13 +55,15 @@ tianji-football-model/
 ├── models/                      # 导出的模型系数与历史回测指标
 │   ├── model_coefficients.json
 │   ├── model_coefficients_v4.json
+│   ├── model_coefficients_v4b.json
 │   ├── results_v1.json
 │   ├── results_v2.json
 │   ├── results_v3.json
 │   └── results_national.json
 ├── docs/
 │   ├── backtest_report.md       # v1/v2/v3 完整回测报告与局限分析
-│   ├── training_report_v4.md    # v4 清洗/训练/验证报告
+│   ├── training_report_v4.md    # v4 报告（结论已更正，见文首）
+│   ├── training_report_v4b.md   # v4b 加法基准重训报告
 │   └── changelog.md             # 版本演进与后续排期
 ├── requirements.txt             # 离线训练依赖
 ├── .gitignore
@@ -112,7 +116,8 @@ cd training
 python3 train_v1.py
 python3 train_v2.py
 python3 train_v3.py
-python3 train_v4.py
+# v4b 重训：数据目录需含 dataset_v4_clean.csv 与 data_old/、data_v2/ 原始 CSV
+TIANJI_MODEL_DATA_DIR=data python3 train_v4.py --out-dir .
 python3 national_team.py
 ```
 
@@ -120,7 +125,7 @@ python3 national_team.py
 
 ## 已知局限与后续排期
 
-- **数据清洗与重训（已完成，2026-12-19）**：原始 125,863 行剔除 22 行脏数据（`payout > 1.0` 共 21 行 + 异常低返还率 1 行），清洗后 125,841 行，概率按线上加法去水口径重算。v4 临场版滚动原点验证 log loss 0.9929 vs 收盘去水 0.9936，逐年略优但 2026 年 95% 置信区间擦着零，**未证明更强**，仅进影子并行记录，不替换现模型。详见 [docs/training_report_v4.md](docs/training_report_v4.md)。
+- **数据清洗与重训（2026-12-19 清洗，2026-12-21 更正重训）**：原始 125,863 行剔除 22 行脏数据，清洗后 125,841 行。旧 v4 临场版 log loss 0.9929 的对比基线是乘法去水（0.9936），即**胜乘法去水、负于加法去水**（0 参数收盘加法去水 0.9927）；以真实收盘赔率加法去水为基准重训 v4b 后 pooled 0.99261，相对纯加法增益 95% CI 含零，**无已证明增量**，move 特征消融无增量。v4b 仅进影子并行记录（版本标记 `v4b-additive-20261221` 重新起算），不替换现模型。详见 [docs/training_report_v4b.md](docs/training_report_v4b.md)。
 - **真实竞彩评测闭环**：待在线快照攒够足够真实竞彩 SP + 赛果样本后，建立自动化 Log Loss / ECE / CLV（Closing Line Value）离线评测管道。
 - **更多详细说明**见 [docs/changelog.md](docs/changelog.md) 与 [docs/backtest_report.md](docs/backtest_report.md)。
 
