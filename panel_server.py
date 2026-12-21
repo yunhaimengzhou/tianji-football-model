@@ -624,6 +624,7 @@ def shadow_probs(m):
         m["modelEdge"] = None
         m["modelBestEdge"] = None
         m["valueTip"] = None
+        m["modelProbsV4"] = None
         return
     first = FIRST_PROBS.get(m.get("id"))
     has_move = 1.0 if first else 0.0
@@ -683,8 +684,112 @@ def shadow_probs(m):
         text = "价值不足·谨慎（最高价值差%+.1f%%）" % (best_edge * 100)
     m["valueTip"] = {"kind": kind, "key": best, "label": PICK_LABEL[best],
                      "odds": odds[best], "edge": best_edge, "text": text}
+    v4_close_probs(m)  # 影子并行记录，失败不影响现模型
 
 
+# 天机 v4 临场版影子（2026-12-20批准进影子并行记录，不展示、不改主推/星级/价值差/账本）。
+# 训练口径：p=收盘去水(乘法还原)、move=open->close；线上最接近口径：p=当前SP加法去水、
+# move=当前去水-首次快照去水。差异如实记录，影子样本结算时按此口径评估。
+V4_CLOSE_MODEL = {'coef': {'grp_americas': [0.0, 0.0, 0.0],
+          'grp_asia': [0.0, 0.0, 0.0],
+          'grp_eu_other': [0.000298, 0.003564, -0.003862],
+          'grp_eu_second': [0.021494, -0.014889, -0.006605],
+          'has_move': [0.0, 0.0, 0.0],
+          'moveA': [-0.003605, -0.001517, 0.005122],
+          'moveD': [0.00562, -0.005065, -0.000554],
+          'moveH': [0.001121, 0.003311, -0.004432],
+          'pA': [-0.012716, -0.005936, 0.018653],
+          'pD': [-0.021618, 0.023832, -0.002214],
+          'pH': [0.017791, -0.001464, -0.016327],
+          'p_diff': [0.015534, 0.002082, -0.017616],
+          'payout_clip': [0.000471, -0.001276, 0.000805]},
+ 'feature_mean': {'grp_americas': 0.0,
+                  'grp_asia': 0.0,
+                  'grp_eu_other': 0.195011,
+                  'grp_eu_second': 0.572331,
+                  'has_move': 1.0,
+                  'moveA': -0.000578,
+                  'moveD': 0.001164,
+                  'moveH': -0.000586,
+                  'pA': 0.311126,
+                  'pD': 0.26119,
+                  'pH': 0.427684,
+                  'p_diff': 0.116558,
+                  'payout_clip': 0.938268},
+ 'feature_std': {'grp_americas': 1.0,
+                 'grp_asia': 1.0,
+                 'grp_eu_other': 0.396209,
+                 'grp_eu_second': 0.494741,
+                 'has_move': 1.0,
+                 'moveA': 0.02722,
+                 'moveD': 0.011475,
+                 'moveH': 0.030025,
+                 'pA': 0.140858,
+                 'pD': 0.0446,
+                 'pH': 0.154874,
+                 'p_diff': 0.292685,
+                 'payout_clip': 0.012727},
+ 'features': ['pH',
+              'pD',
+              'pA',
+              'p_diff',
+              'payout_clip',
+              'grp_eu_second',
+              'grp_eu_other',
+              'grp_americas',
+              'grp_asia',
+              'moveH',
+              'moveD',
+              'moveA',
+              'has_move'],
+ 'intercept': [0.008887, 0.01076, -0.019646]}
+
+def v4_close_probs(m):
+    """v4临场版三向概率，只写 m['modelProbsV4'] 供快照/信号日志影子对比。"""
+    probs, odds = m.get("probs") or {}, m.get("odds") or {}
+    if len(probs) < 3 or not all(odds.get(k) for k in ("home", "draw", "away")):
+        m["modelProbsV4"] = None
+        return
+    first = FIRST_PROBS.get(m.get("id"))
+    league = m.get("league") or ""
+    feats = {
+        "pH": probs["home"], "pD": probs["draw"], "pA": probs["away"],
+        "p_diff": probs["home"] - probs["away"],
+        "payout_clip": max(0.90, min(0.96, m.get("payoutRate") or 0.938268)),
+        "moveH": (probs["home"] - first["home"]) if first else 0.0,
+        "moveD": (probs["draw"] - first["draw"]) if first else 0.0,
+        "moveA": (probs["away"] - first["away"]) if first else 0.0,
+        "has_move": 1.0 if first else 0.0,
+    }
+    for g, names in _LEAGUE_GROUPS.items():
+        feats["grp_" + g] = 1.0 if league in names else 0.0
+    mean, std = V4_CLOSE_MODEL["feature_mean"], V4_CLOSE_MODEL["feature_std"]
+    keys = ("home", "draw", "away")
+    logits = [math.log(max(probs[k], 1e-6)) + V4_CLOSE_MODEL["intercept"][i]
+              for i, k in enumerate(keys)]
+    for name in V4_CLOSE_MODEL["features"]:
+        x = feats.get(name, mean[name])
+        z = (x - mean[name]) / (std[name] or 1.0)
+        c = V4_CLOSE_MODEL["coef"][name]
+        for i in range(3):
+            logits[i] += c[i] * z
+    mx = max(logits)
+    exps = [math.exp(v - mx) for v in logits]
+    tot = sum(exps)
+    m["modelProbsV4"] = {k: round(exps[i] / tot, 4) for i, k in enumerate(keys)}
+
+
+DRAW_GUARD_THRESHOLD = 0.28  # 防平提示阈值：模型平局概率>=28%才标（2026-12-20）
+
+def _draw_guard(m):
+    """防平影子标记：平局概率/平SP/是否触发。不改主推/星级/账本。"""
+    mp = m.get("modelProbs") or {}
+    dp = mp.get("draw")
+    dsp = (m.get("odds") or {}).get("draw")
+    if dp is None:
+        return None
+    return {"drawProb": dp, "drawSp": dsp,
+            "triggered": bool(dp >= DRAW_GUARD_THRESHOLD and dsp)}
 def append_snapshots(data):
     """把竞彩在售场次快照追加到 snapshots.jsonl。失败不拖垮面板。"""
     try:
@@ -715,7 +820,8 @@ def append_snapshots(data):
                 "pick": m.get("pick"),
                 "modelProbs": m.get("modelProbs"),
                 "modelProbsRaw": m.get("modelProbsRaw"),
-                "modelEdge": m.get("modelEdge"),
+                "modelEdge": m.get("modelEdge"), "drawGuard": _draw_guard(m),
+                "modelProbsV4": m.get("modelProbsV4"),
                 "state": m.get("state"),
                 "homeScore": m.get("homeScore"), "awayScore": m.get("awayScore"),
             })
@@ -984,6 +1090,242 @@ def _tongjiang_combo(m):
     return {"combo": key, "history": st, "note": "同奖组合历史分布，影子验证中"} if st else {"combo": key, "history": None}
 
 
+# --- 外盘错位硬源（2026-12-19 新接）：football-data.co.uk fixtures.csv ---
+# 免费公开、无需注册：未来赛程的 Bet365/市场平均/最高赔率、亚盘线与大小球。
+# 只进后台影子记录（signals.extOdds），不改主推/星级/账本、不在面板展示；
+# 用来影子验证“竞彩SP vs 外盘共识错位”是否有增量。抓不到如实记 None。
+_FD_CACHE = {"ts": 0, "rows": []}
+_FD_ALIAS = {
+    "man city": "manchester city", "man united": "manchester united",
+    "nottm forest": "nottingham forest", "ath madrid": "atletico madrid",
+    "ath bilbao": "athletic club", "mgladbach": "borussia monchengladbach",
+    "ein frankfurt": "eintracht frankfurt", "fc koln": "cologne", "koln": "cologne",
+    "vallecano": "rayo vallecano", "milan": "ac milan", "inter": "inter milan",
+    "psv eindhoven": "psv", "for sittard": "fortuna sittard",
+    "az alkmaar": "az", "excelsior": "excelsior rotterdam",
+    "nijmegen": "nec nijmegen", "den haag": "ado den haag",
+    "west ham": "west ham united", "newcastle": "newcastle united",
+    "leeds": "leeds united", "birmingham": "birmingham city",
+    "tottenham": "tottenham hotspur", "wolves": "wolverhampton wanderers",
+    "sheffield weds": "sheffield wednesday", "west brom": "west bromwich albion",
+    "qpr": "queens park rangers", "dortmund": "borussia dortmund",
+    "leverkusen": "bayer leverkusen", "bayern munich": "bayern munchen",
+    "hamburg": "hamburger sv", "porto": "fc porto", "sporting": "sporting cp",
+    "santander": "racing santander", "betis": "real betis",
+    "sociedad": "real sociedad", "espanol": "espanyol",
+    "la coruna": "deportivo la coruna", "sp gijon": "sporting gijon",
+    "athletic club": "athletic club", "atletico madrid": "atletico madrid",
+}
+_FD_ZH = {  # ESPN 英文名缺失的竞彩场次，用中文队名兜底匹配
+    "美因茨": "mainz", "科隆": "cologne", "埃沃斯堡": "elversberg",
+    "汉堡": "hamburger sv", "SBV精英": "excelsior rotterdam",
+    "阿尔克马": "az", "AC米兰": "ac milan", "科莫": "como",
+    "奈梅亨": "nec nijmegen", "海牙": "ado den haag",
+    "巴列卡诺": "rayo vallecano", "马拉加": "malaga",
+    "柏林联合": "union berlin", "霍芬海姆": "hoffenheim",
+    "纽伦堡": "nurnberg", "奥斯纳": "osnabruck",
+    "格拉夫": "de graafschap", "赫拉克勒": "heracles",
+    "西布罗姆": "west bromwich albion", "谢菲联": "sheffield united",
+}
+
+def _fd_norm(name):
+    import unicodedata as _ud
+    t = _ud.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode().lower()
+    t = t.replace("'", "").replace(".", " ").replace("-", " ")
+    t = re.sub(r"\b(fc|afc|cf|sc|as|ac|rc|cd|ud|sd|ss|us|vfb|vfl|tsg|bsc|sv|fk|sk|de|la|el)\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return _FD_ALIAS.get(t, t)
+
+def _fd_rows():
+    if time.time() - _FD_CACHE["ts"] < 6 * 3600 and _FD_CACHE["rows"]:
+        return _FD_CACHE["rows"]
+    rows = []
+    try:
+        import csv as _csv, io as _io
+        text = fetch_bytes("https://www.football-data.co.uk/fixtures.csv", timeout=15).decode("utf-8-sig", "ignore")
+        for r in _csv.DictReader(_io.StringIO(text)):
+            if r.get("HomeTeam") and r.get("AwayTeam"):
+                rows.append(r)
+    except Exception:
+        rows = []
+    if rows:
+        _FD_CACHE.update(ts=time.time(), rows=rows)
+    return _FD_CACHE["rows"]
+
+def _fd_odds(m):
+    rows = _fd_rows()
+    if not rows:
+        return None
+    home = _fd_norm(m.get("homeEn") or _FD_ZH.get(m.get("home") or ""))
+    away = _fd_norm(m.get("awayEn") or _FD_ZH.get(m.get("away") or ""))
+    if not home or not away:
+        return None
+    def _match(a, b):
+        return a and b and (a == b or a in b or b in a)
+    kick = str(m.get("kickoff") or "")[:10]
+    best = None
+    for r in rows:
+        if _match(_fd_norm(r["HomeTeam"]), home) and _match(_fd_norm(r["AwayTeam"]), away):
+            try:
+                dd, mm, yy = str(r.get("Date") or "").split("/")
+                rdate = "%s-%s-%s" % (yy, mm, dd)
+            except Exception:
+                rdate = ""
+            # 欧洲日期与北京时间开赛可差1天，容忍±2天；超出视为别的轮次不猜
+            try:
+                gap = abs((datetime.fromisoformat(rdate) - datetime.fromisoformat(kick)).days) if kick and rdate else 9
+            except Exception:
+                gap = 9
+            if gap <= 2 and (best is None or gap < best[0]):
+                best = (gap, r)
+    if not best:
+        return None
+    r = best[1]
+    def _o(*keys):
+        out = {}
+        for k, key in zip(("home", "draw", "away"), keys):
+            try:
+                out[k] = float(r[key])
+            except Exception:
+                return None
+        return out
+    avg = _o("AvgH", "AvgD", "AvgA")
+    ext_probs = None
+    if avg:
+        raw = {k: 1.0 / v for k, v in avg.items()}
+        excess = sum(raw.values()) - 1.0
+        ext_probs = {k: round(v - excess / 3.0, 4) for k, v in raw.items()}
+    probs = m.get("probs") or {}
+    diff = None
+    if ext_probs and len(probs) == 3:
+        diff = {k: round((probs[k] - ext_probs[k]) * 100, 2) for k in ext_probs}
+    def _f(key):
+        try:
+            return float(r[key])
+        except Exception:
+            return None
+    return {"div": r.get("Div"), "date": r.get("Date"),
+            "homeTeam": r.get("HomeTeam"), "awayTeam": r.get("AwayTeam"),
+            "bet365": _o("B365H", "B365D", "B365A"), "avg": avg,
+            "max": _o("MaxH", "MaxD", "MaxA"),
+            "extProbs": ext_probs, "jcMinusExtPp": diff,
+            "ahLine": _f("AHh"), "ahAvgHome": _f("AvgAHH"), "ahAvgAway": _f("AvgAHA"),
+            "ou25AvgOver": _f("Avg>2.5"), "ou25AvgUnder": _f("Avg<2.5"),
+            "referee": (r.get("Referee") or None),
+            "source": "football-data.co.uk fixtures.csv 外盘共识（影子）"}
+
+# --- 滚动xG硬源（2026-12-20 新接）：football-data.co.uk 本赛季逐场CSV ---
+# 免费公开、无需注册：16个联赛逐场 HxG/AxG 真预期进球、射门/射正、裁判与牌。
+# 只进后台影子记录（signals.xgForm），不改主推/星级/账本、不在面板展示；
+# 用来影子验证“近5场/赛季滚动xG攻防”对胜负判断是否有增量。抓不到如实记 None。
+_XG_CACHE = {"ts": 0, "teams": {}, "referees": {}}
+_XG_DIVS = ("E0", "E1", "SP1", "SP2", "I1", "I2", "D1", "D2",
+            "F1", "F2", "N1", "P1", "B1", "T1", "G1", "SC0")
+
+def _xg_season_code():
+    d = now_bj().date()
+    y = d.year if d.month >= 8 else d.year - 1
+    return "%02d%02d" % (y % 100, (y + 1) % 100)
+
+def _xg_tables():
+    if time.time() - _XG_CACHE["ts"] < 12 * 3600 and _XG_CACHE["teams"]:
+        return _XG_CACHE["teams"], _XG_CACHE["referees"]
+    import csv as _csv, io as _io
+    season = _xg_season_code()
+    def one(div):
+        try:
+            text = fetch_bytes(
+                "https://www.football-data.co.uk/mmz4281/%s/%s.csv" % (season, div),
+                timeout=15).decode("utf-8-sig", "ignore")
+            return list(_csv.DictReader(_io.StringIO(text)))
+        except Exception:
+            return []
+    rows = []
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for part in ex.map(one, _XG_DIVS):
+                rows.extend(part)
+    except Exception:
+        rows = []
+    def _num(r, key):
+        try:
+            return float(r[key])
+        except Exception:
+            return None
+    teams, referees = {}, {}
+    for r in rows:
+        if not r.get("HomeTeam") or _num(r, "HxG") is None or _num(r, "AxG") is None:
+            continue
+        for side, opp in (("Home", "Away"), ("Away", "Home")):
+            name = r[side + "Team"]
+            teams.setdefault(_fd_norm(name), []).append({
+                "date": r.get("Date"), "div": r.get("Div"), "name": name,
+                "xgf": _num(r, "HxG" if side == "Home" else "AxG"),
+                "xga": _num(r, "AxG" if side == "Home" else "HxG"),
+                "gf": _num(r, "FTHG" if side == "Home" else "FTAG"),
+                "ga": _num(r, "FTAG" if side == "Home" else "FTHG"),
+                "shots": _num(r, "HS" if side == "Home" else "AS"),
+                "sot": _num(r, "HST" if side == "Home" else "AST")})
+        ref = (r.get("Referee") or "").strip()
+        if ref:
+            referees.setdefault(ref.lower(), []).append({
+                "yellow": (_num(r, "HY") or 0) + (_num(r, "AY") or 0),
+                "red": (_num(r, "HR") or 0) + (_num(r, "AR") or 0),
+                "fouls": (_num(r, "HF") or 0) + (_num(r, "AF") or 0)})
+    if teams:
+        _XG_CACHE.update(ts=time.time(), teams=teams, referees=referees)
+    return _XG_CACHE["teams"], _XG_CACHE["referees"]
+
+def _xg_team(teams, en_name, zh_name):
+    key = _fd_norm(en_name or _FD_ZH.get(zh_name or ""))
+    if not key:
+        return None
+    hit = teams.get(key)
+    if hit is None:
+        cand = [k for k in teams if key in k or k in key]
+        hit = teams[cand[0]] if len(cand) == 1 else None
+    if not hit or len(hit) < 3:
+        return None
+    def _avg(seq, field):
+        vals = [x[field] for x in seq if x.get(field) is not None]
+        return round(sum(vals) / len(vals), 3) if vals else None
+    last5 = hit[-5:]
+    return {"name": hit[-1]["name"], "div": hit[-1]["div"], "games": len(hit),
+            "lastDate": hit[-1]["date"],
+            "xgfSeason": _avg(hit, "xgf"), "xgaSeason": _avg(hit, "xga"),
+            "xgfLast5": _avg(last5, "xgf"), "xgaLast5": _avg(last5, "xga"),
+            "gfLast5": _avg(last5, "gf"), "gaLast5": _avg(last5, "ga"),
+            "shotsLast5": _avg(last5, "shots"), "sotLast5": _avg(last5, "sot")}
+
+def _xg_form(m, referee_name=None):
+    teams, referees = _xg_tables()
+    if not teams:
+        return None
+    home = _xg_team(teams, m.get("homeEn"), m.get("home"))
+    away = _xg_team(teams, m.get("awayEn"), m.get("away"))
+    if not home and not away:
+        return None
+    ref_stats = None
+    if referee_name:
+        seq = referees.get(str(referee_name).strip().lower())
+        if seq:
+            ref_stats = {"name": referee_name, "games": len(seq),
+                         "yellowPerMatch": round(sum(x["yellow"] for x in seq) / len(seq), 2),
+                         "redPerMatch": round(sum(x["red"] for x in seq) / len(seq), 3),
+                         "foulsPerMatch": round(sum(x["fouls"] for x in seq) / len(seq), 1)}
+    edge = exp_home = exp_away = None
+    if home and away:
+        # 预期进球：主队进攻xG与客队防守xGA取平均，反之亦然（影子特征）
+        exp_home = round((home["xgfLast5"] + away["xgaLast5"]) / 2, 3)
+        exp_away = round((away["xgfLast5"] + home["xgaLast5"]) / 2, 3)
+        edge = round(exp_home - exp_away, 3)
+    return {"home": home, "away": away, "xgEdgeLast5": edge,
+            "expHomeXgLast5": exp_home, "expAwayXgLast5": exp_away,
+            "refereeStats": ref_stats,
+            "source": "football-data.co.uk 本赛季逐场xG/射门/裁判CSV 滚动（影子）"}
+
+
 def attach_signals(matches):
     """给每场附加公开信号（影子特征）与中文简述；失败不拖垮面板。"""
     _GEO_BUDGET["n"] = 0
@@ -1002,7 +1344,8 @@ def attach_signals(matches):
     for m in pre:
         if m.get("isJc") or len(detail_ids) < 8:
             detail_ids.add(str(m["espnId"]))
-    cov = {"oddsMove": 0, "density": 0, "weather": 0, "distance": 0,
+    cov = {"oddsMove": 0, "density": 0, "weather": 0, "distance": 0, "extOdds": 0,
+           "xgForm": 0,
            "lineup": 0, "injury": 0, "referee": 0, "news": 0, "total": len(matches)}
     for m in matches:
         try:
@@ -1057,6 +1400,19 @@ def attach_signals(matches):
                                       "note": "球员流动后台特征：首发名单/伤停/阵型，不在面板展示"},
                    "tongjiangCombo": _tongjiang_combo(m),
                    "referee": summ.get("referee"), "news": news}
+            try:
+                sig["extOdds"] = _fd_odds(m)
+            except Exception:
+                sig["extOdds"] = None
+            if sig.get("extOdds"):
+                cov["extOdds"] += 1
+            try:
+                _ref_name = (sig.get("extOdds") or {}).get("referee") or summ.get("referee")
+                sig["xgForm"] = _xg_form(m, _ref_name)
+            except Exception:
+                sig["xgForm"] = None
+            if sig.get("xgForm"):
+                cov["xgForm"] += 1
             m["signals"] = sig
             parts = []
             if move and any(abs(v) >= 0.5 for v in move.values()):
@@ -1226,6 +1582,7 @@ def attach_signals(matches):
                 comp = max(m["modelProbs"], key=m["modelProbs"].get)
                 m["compositePick"] = comp
                 m["compositeLabel"] = PICK_LABEL[comp]
+                m["drawGuard"] = _draw_guard(m)
                 against = (adj < -1.5 and m.get("pick") == "home") or \
                           (adj > 1.5 and m.get("pick") == "away") or cup_risk >= 1.0
                 m["causalRisk"] = bool(against)
@@ -1258,7 +1615,7 @@ def append_signals(data):
                 "kickoff": m.get("kickoff"), "probs": m.get("probs"),
                 "modelProbs": m.get("modelProbs"),
                 "modelProbsRaw": m.get("modelProbsRaw"), "pick": m.get("pick"),
-                "rating": m.get("rating"), "signals": m.get("signals"),
+                "rating": m.get("rating"), "signals": m.get("signals"), "drawGuard": _draw_guard(m), "modelProbsV4": m.get("modelProbsV4"),
                 "state": m.get("state"), "homeScore": m.get("homeScore"),
                 "awayScore": m.get("awayScore")})
         if rows:
@@ -1896,7 +2253,7 @@ class PanelStore:
             _ms=[]
             for _m in data.get("matches",[]):
                 _m=dict(_m)
-                _m.pop("signals",None); _m.pop("modelEdge",None)
+                _m.pop("signals",None); _m.pop("modelEdge",None); _m.pop("modelProbsV4",None)
                 _m.pop("venueCity",None); _m.pop("venueCountry",None)
                 if not _m.get("isJc"):
                     _m.pop("valueTip",None)
@@ -1904,7 +2261,7 @@ class PanelStore:
                     if _m.get("explain"): _m["explain"]=_m["explain"][:2]
                 _ms.append({k:v for k,v in _m.items() if v not in (None,"",[],{}) or k in ("odds","probs")})
             data["matches"]=_ms
-            data["panelVersion"] = "2026-12-18-oss1"
+            data["panelVersion"] = "2026-12-21-oss2"
             data["lastError"] = self.last_error
             data["refreshing"] = self.refreshing
             data["ageSec"] = int(self.age() or 0)
@@ -2215,7 +2572,7 @@ main{max-width:920px;margin:0 auto;padding:14px 14px 96px}
 .odd b{display:block;font-size:14px;font-weight:600}.odd span{font-size:12px;color:#6b7a86}
 .odd.sel{background:#0d3b2e;color:#fff;border-color:#0d3b2e}.odd.sel span{color:#cfe6dc}
 .info{font-size:13px;color:#44545f;line-height:1.65}
-.valueTip{font-size:12.5px;font-weight:700;border-radius:7px;padding:5px 8px;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.valueTip.candidate{color:#0b5d3b;background:#e3f4e9}.valueTip.none,.valueTip.weak{color:#8a97a3;background:#eef2f0}.valueTip.hot{color:#b03a2e;background:#fdecea}
+.valueTip{font-size:12.5px;font-weight:700;border-radius:7px;padding:5px 8px;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.valueTip.candidate{color:#0b5d3b;background:#e3f4e9}.valueTip.none,.valueTip.weak{color:#8a97a3;background:#eef2f0}.valueTip.hot{color:#b03a2e;background:#fdecea}.valueTip.drawGuard{color:#8a5a00;background:#fdf3d7}
 .shadow{font-size:12px;color:#7a6a2f;background:#fdf8e3;border-radius:7px;padding:5px 8px;margin-top:7px}
 .rating{font-weight:700}.r-推荐{color:#0d7a4a}.r-谨慎{color:#b8860b}.r-观望{color:#8a97a3}
 table{width:100%;border-collapse:collapse;background:#fff;font-size:13px}
@@ -2348,6 +2705,7 @@ footer{max-width:920px;margin:0 auto;padding:6px 14px 30px;font-size:12px;color:
 <p><b>价值差</b>：价值差＝天机概率×赔率－1。大于0是价值候选，－2%～0接近合理，－8%以下观望。例：概率56%、赔率1.70，价值差约－4.8%，长期每投100约亏4.8。热门低赔容易中但价值为负，不适合串关。</p>
 <p><b>让球价值</b>：同理算让球盘，方向是让球后的主胜/平/客胜，串关选让球时参考。</p>
 <p><b>天机模型</b>：赔率去水概率为地基，再用战意（保级/争冠/欧战）、近5场、赛程密度、首发伤停、赔率异动、杯赛爆冷风险小幅修正，单场上限4.5个百分点。因果只在后台算，不在卡片展示；与主推冲突仅记录不降星。模型影子验证中，不改账本主推。</p>
+<p><b>防平</b>：平局概率高（28%以上）的场次卡片会标「防平」。防平是买保险、不是有价值：串关避开或双选防一手，单买平长期期望仍为负。</p>
 <p><b>数据</b>：面板精简展示，后台全量收集：体彩SP每10分钟快照、参考盘、排名近况、首发伤停、新闻、天气距离、直播沙盘轨迹。抓不到如实暂无，不编造，不用内幕传闻。</p>
 <p><b>直播/赔率</b>：直播只播体彩场次沙盘；赔率页是竞彩与参考盘概率对比，快照攒够后显示真实走势。</p>
 <p><b>建议</b>：建议页提交不公开，整理后商议再改，不擅自改面板。</p>
@@ -2457,6 +2815,7 @@ function card(m){
  const mp=m.modelProbs, be=m.modelBestEdge;
  const shadow=mp?`<div class="shadow">天机模型：主胜 ${pct(mp.home)} 平 ${pct(mp.draw)} 客胜 ${pct(mp.away)}${be?` · 最高价值差 ${(be.edge*100).toFixed(1)}%（${be.label}）`:''}（天机验证中，不影响推荐）${m.signalText?`<br>公开信号：${esc(m.signalText)}（影子记录）`:''}</div>`:'';
  const vt=(m.isJc?((m.valueTip?`<div class="valueTip ${esc(m.valueTip.kind)}">${esc(m.valueTip.text)}</div>`:'<div class="valueTip none">无胜平负盘·仅让球，价值差暂无</div>')+(m.rqValueTip?`<div class="valueTip ${m.rqValueTip.edge>-0.02?'candidate':'weak'}">${esc(m.rqValueTip.text)}</div>`:'')):'');
+ const dg=(m.isJc&&mp&&mp.draw>=0.28&&m.odds?.draw)?`<div class="valueTip drawGuard">防平：平局概率 ${pct(mp.draw)} · 平SP ${Number(m.odds.draw).toFixed(2)}</div>`:'';
  const scores=(m.scoreTop3||[]).map(s=>`<span class="scoreCap"><b>${esc(s.label)}</b><span>赔率 ${Number(s.odds).toFixed(2)}</span></span>`).join('');
  return `<div class="card${m.isJc?'':' ref'}"><div class="meta"><span class="badge${m.isJc?' jc':''}">${esc(m.jcCode||'参考盘·不可出票')}</span><span>${esc(lzh(m.league))}</span><span>销售日 ${esc(m.dayKey||'')}</span><span>北京时间 ${esc((m.kickoff||'').slice(5))} 开赛</span>
  ${m.buyEndTime?`<span>停售 ${esc(m.buyEndTime.slice(5,16))} · 倒计时 <span class="countdown" data-end="${esc(m.buyEndTime)}">--</span></span>`:''}
@@ -2467,7 +2826,7 @@ function card(m){
  <div class="info"><span class="rating r-${esc(m.rating)}">${esc(m.rating)}</span> ${'★'.repeat(m.confidence||1)}${'☆'.repeat(5-(m.confidence||1))}
  主推 <b>${esc(m.pickLabel||'')}</b>${m.coverLabel?' · 防'+esc(m.coverLabel.replace('防','')):''}
  ${m.payoutRate?' · 返还率 '+pct(m.payoutRate):''}${m.sourceAgree===false?' · 双源分歧':''}
- ${scores?`<div class="scoreTop"><span class="scoreTopLab">比分前三</span>${scores}</div>`:''}</div>${jcPlays(m)}${(m.explain&&m.explain.length)?`<details class="explain"><summary>智能讲解：为什么主推${esc(m.pickLabel||'')}、要防什么</summary>${m.explain.map(e=>`<p>${esc(e)}</p>`).join('')}</details>`:''}${shadow}${vt}</div>`;}
+ ${scores?`<div class="scoreTop"><span class="scoreTopLab">比分前三</span>${scores}</div>`:''}</div>${jcPlays(m)}${(m.explain&&m.explain.length)?`<details class="explain"><summary>智能讲解：为什么主推${esc(m.pickLabel||'')}、要防什么</summary>${m.explain.map(e=>`<p>${esc(e)}</p>`).join('')}</details>`:''}${shadow}${vt}${dg}</div>`;}
 
 // ---- 今日主推票 / 稳胆榜（空间版元素）----
 function topPicks(n){return DATA.matches.filter(m=>m.isJc&&(day==='all'?m.dayKey===(DATA.saleDays?.[0]||DATA.today):m.dayKey===day)&&m.state==='pre')

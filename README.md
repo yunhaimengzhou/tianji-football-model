@@ -9,11 +9,14 @@
 
 1. **离线回测与消融框架（`training/`）**
    - 覆盖 **38 个全球俱乐部联赛**（`football-data.co.uk` 2016–2026，共计 **125,863 场**）及国家队 Elo 降级模型（16,512 场）。
-   - 严格按时间切分（2026-01-01 前训练，2026 年测试），完整提供 v1（五大联赛）→ v2（38 联赛）→ v3（特征分层消融 + 十年/五年衰减对比 + 集成）的可复现脚本与报告（见 [docs/backtest_report.md](docs/backtest_report.md)）。
+   - 严格按时间切分（2026-01-01 前训练，2026 年测试），完整提供 v1（五大联赛）→ v2（38 联赛）→ v3（特征分层消融 + 十年/五年衰减对比 + 集成）→ v4（清洗后残差校准，滚动原点验证）的可复现脚本与报告（见 [docs/backtest_report.md](docs/backtest_report.md) 与 [docs/training_report_v4.md](docs/training_report_v4.md)）。
 2. **零依赖实时概率看板与快照采集服务（`panel_server.py`）**
    - 仅使用 **Python 3 标准库**（无需显卡、无需第三方依赖、不含任何密钥），开箱即跑。
    - 自动采集在售竞彩五玩法 SP（胜平负 / 让球 / 比分 / 总进球 / 半全场）与 ESPN / DraftKings 参考盘，每 10 分钟写入 `snapshots.jsonl` 与 `signals.jsonl`（500MB 按时间戳归档不覆写），并支持自动赛果结算账本。
    - 3 项盘采用加法去水修正热门-冷门偏差（FLB），多项盘（比分/总进球/半全场）采用乘法归一避免地板失真；纯模型概率（`modelProbsRaw`）与信号修正并行留档，不改写主推星级与评级。
+   - 后台影子数据源共 12 个：竞彩 SP 五玩法、ESPN 参考盘、ESPN 近况排名积分榜、ESPN 首发伤停阵型、ESPN 新闻舆情、ESPN 直播比分事件轨迹、Open-Meteo 天气、赔率异动快照自采、同奖组合历史表、ESPN 球队技术统计、football-data.co.uk 外盘共识赔率（`extOdds`，竞彩与外盘错位）、football-data.co.uk 本赛季逐场 xG/射门/裁判滚动特征（`xgForm`）。新源只进后台影子记录，不改主推与账本。
+   - 防平提示：模型平局概率 ≥28% 的竞彩卡片标注「防平」（保险提示，不是价值信号），触发情况以 `drawGuard` 影子记录。
+   - v4 临场版影子：`modelProbsV4` 与现模型同场并行落快照/信号日志，面板不展示、不改主推，待真实样本验证后再评估。
 
 ---
 
@@ -27,6 +30,8 @@
 | v3 D 层（+ 战意 / 连客） | 0.9989 | 0.5966 | 51.2% | -5.2% |
 | 纯泊松进球模型 | 1.0468 | 0.6292 | 47.3% | -7.2% |
 | v3 集成（含开→收盘变化*） | 0.9968 | 0.5953 | 51.4% | -4.5% |
+| v4 临场版（2023–2026 滚动原点，清洗后） | 0.9929 | — | — | 不报（无收盘赔率结算口径） |
+| 收盘去水基线（同子集） | 0.9936 | — | — | — |
 
 > **重要方法论警示**：  
 > - `*` v3 中 `open→close` 赔率变化层若按开盘价结算存在前瞻时序陷阱，按收盘价近似结算后正 ROI 消失（详见 [docs/backtest_report.md](docs/backtest_report.md)）。  
@@ -43,15 +48,18 @@ tianji-football-model/
 │   ├── train_v1.py              # 五大联赛基线与多分类逻辑回归
 │   ├── train_v2.py              # 38 联赛扩覆盖
 │   ├── train_v3.py              # 增强层消融 + 十年对比 + 集成
+│   ├── train_v4.py              # 清洗 + 残差校准 + 滚动原点验证
 │   └── national_team.py         # 国家队 Elo 概率模型
 ├── models/                      # 导出的模型系数与历史回测指标
 │   ├── model_coefficients.json
+│   ├── model_coefficients_v4.json
 │   ├── results_v1.json
 │   ├── results_v2.json
 │   ├── results_v3.json
 │   └── results_national.json
 ├── docs/
 │   ├── backtest_report.md       # v1/v2/v3 完整回测报告与局限分析
+│   ├── training_report_v4.md    # v4 清洗/训练/验证报告
 │   └── changelog.md             # 版本演进与后续排期
 ├── requirements.txt             # 离线训练依赖
 ├── .gitignore
@@ -104,6 +112,7 @@ cd training
 python3 train_v1.py
 python3 train_v2.py
 python3 train_v3.py
+python3 train_v4.py
 python3 national_team.py
 ```
 
@@ -111,7 +120,7 @@ python3 national_team.py
 
 ## 已知局限与后续排期
 
-- **数据清洗与重训**：历史回测中存在极少量跨列回退导致的异常赔率行（`payout > 1.0`），后续将在清洗同源赔率后以严格无前瞻特征、对数几率空间重新校准。
+- **数据清洗与重训（已完成，2026-12-19）**：原始 125,863 行剔除 22 行脏数据（`payout > 1.0` 共 21 行 + 异常低返还率 1 行），清洗后 125,841 行，概率按线上加法去水口径重算。v4 临场版滚动原点验证 log loss 0.9929 vs 收盘去水 0.9936，逐年略优但 2026 年 95% 置信区间擦着零，**未证明更强**，仅进影子并行记录，不替换现模型。详见 [docs/training_report_v4.md](docs/training_report_v4.md)。
 - **真实竞彩评测闭环**：待在线快照攒够足够真实竞彩 SP + 赛果样本后，建立自动化 Log Loss / ECE / CLV（Closing Line Value）离线评测管道。
 - **更多详细说明**见 [docs/changelog.md](docs/changelog.md) 与 [docs/backtest_report.md](docs/backtest_report.md)。
 
