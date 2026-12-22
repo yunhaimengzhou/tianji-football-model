@@ -848,6 +848,337 @@ def _draw_guard(m):
             "drawSp": dsp,
             "triggered": bool(dp is not None and dp >= DRAW_GUARD_THRESHOLD and dsp),
             "triggeredDevig": bool(devig_dp is not None and devig_dp >= DRAW_GUARD_THRESHOLD and dsp)}
+
+def _event_time_fields(data, m):
+    """快照截点字段（影子落盘专用，不进 payload/展示）。
+
+    observed_at=数据采集时间，as_of=预测截点（本批刷新时点）。
+    校验 observed_at<=as_of<kickoff，不满足只标记不静默丢弃：
+    赛中/赛后行会带 as_of_not_before_kickoff，离线赛前分析按
+    eventTimeOk 过滤即可。时间均为北京时间字符串。"""
+    observed = data.get("fetchedAt") or None
+    as_of = observed
+    flags = []
+    def _parse(s):
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                return datetime.strptime(str(s)[:19], fmt)
+            except Exception:
+                continue
+        return None
+    t_obs, t_asof, t_kick = _parse(observed), _parse(as_of), _parse(m.get("kickoff"))
+    if t_obs is None:
+        flags.append("missing_observed_at")
+    if t_asof is None:
+        flags.append("missing_as_of")
+    if t_kick is None:
+        flags.append("missing_kickoff")
+    if t_obs is not None and t_asof is not None and t_obs > t_asof:
+        flags.append("observed_after_as_of")
+    if t_asof is not None and t_kick is not None and not t_asof < t_kick:
+        flags.append("as_of_not_before_kickoff")
+    t_buy = _parse(m.get("buyEndTime"))
+    mins = (round((t_buy - t_asof).total_seconds() / 60.0, 1)
+            if t_buy is not None and t_asof is not None else None)
+    return {"observed_at": observed, "as_of": as_of,
+            "eventTimeOk": not flags, "eventTimeFlags": flags,
+            "minsToBuyEnd": mins,
+            "isPreCutoff": (mins > 0) if mins is not None else None}
+
+_SM_CACHE = {"ts": 0, "events": [], "markets": {}}
+_SM_ALIAS = {"athletic bilbao": "athletic club", "central coast": "central coast mariners",
+             "sporting": "sporting cp", "porto": "fc porto"}
+
+def _sm_norm(name):
+    t = _fd_norm(name)
+    return _SM_ALIAS.get(t, t)
+
+def _sm_get(path):
+    return json.loads(fetch_bytes("https://api.smarkets.com/v3" + path, timeout=12).decode("utf-8", "ignore"))
+
+def _sm_events():
+    if time.time() - _SM_CACHE["ts"] < 3 * 3600 and _SM_CACHE["events"]:
+        return _SM_CACHE["events"]
+    start = (datetime.now(timezone.utc) - timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    end = (datetime.now(timezone.utc) + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    path = ("/events/?state=upcoming&type=football_match"
+            "&start_datetime_min=%s&start_datetime_max=%s&limit=50" % (start, end))
+    events = []
+    try:
+        for _ in range(16):  # 每页50场，封顶800场防失控
+            data = _sm_get(path)
+            for e in data.get("events") or []:
+                name = str(e.get("name") or "")
+                if " vs " not in name:
+                    continue
+                home, away = name.split(" vs ", 1)
+                try:
+                    kick_bj = (datetime.strptime(str(e.get("start_datetime"))[:19], "%Y-%m-%dT%H:%M:%S")
+                               + timedelta(hours=8))
+                except Exception:
+                    continue
+                events.append({"id": str(e.get("id")), "name": name,
+                               "home": _sm_norm(home), "away": _sm_norm(away),
+                               "kickBj": kick_bj, "startUtc": e.get("start_datetime")})
+            nxt = (data.get("pagination") or {}).get("next_page")
+            if not nxt:
+                break
+            path = "/events/" + nxt
+    except Exception:
+        events = []
+    if events:
+        _SM_CACHE.update(ts=time.time(), events=events)
+    return _SM_CACHE["events"]
+
+def _sm_prefetch(matches):
+    """批量匹配交易所盘口，返回 {matches下标: exchangeOdds}；失败返回空。"""
+    try:
+        events = _sm_events()
+        if not events:
+            return {}
+        # 竞彩全覆盖优先，参考盘按开赛先后补到80场封顶（防首刷请求过重）
+        order = sorted(range(len(matches)),
+                       key=lambda i: (0 if matches[i].get("isJc") else 1,
+                                      matches[i].get("kickoff") or ""))
+        picked = {}
+        for i in order:
+            if len(picked) >= 80 and not matches[i].get("isJc"):
+                continue
+            m = matches[i]
+            if m.get("state") not in (None, "pre"):
+                continue
+            home = _sm_norm(m.get("homeEn") or _FD_ZH.get(m.get("home") or ""))
+            away = _sm_norm(m.get("awayEn") or _FD_ZH.get(m.get("away") or ""))
+            if not home or not away:
+                continue
+            try:
+                kick = datetime.strptime(str(m.get("kickoff"))[:16], "%Y-%m-%d %H:%M")
+            except Exception:
+                continue
+            best = None
+            for e in events:
+                def _match(a, b):
+                    return a and b and (a == b or a in b or b in a)
+                if not (_match(e["home"], home) and _match(e["away"], away)):
+                    continue
+                gap_h = abs((e["kickBj"] - kick).total_seconds()) / 3600.0
+                if gap_h <= 3 and (best is None or gap_h < best[0]):
+                    best = (gap_h, e)
+            if best:
+                picked[i] = best[1]
+        if not picked:
+            return {}
+        # 市场/合约映射进程内缓存，只为新事件批量抓（markets响应大，每批10个事件）
+        missing = [e["id"] for e in picked.values() if e["id"] not in _SM_CACHE["markets"]]
+        for s in range(0, len(missing), 10):
+            chunk = missing[s:s + 10]
+            data = _sm_get("/events/%s/markets/" % ",".join(chunk))
+            for mk in data.get("markets") or []:
+                if mk.get("slug") == "winner":
+                    _SM_CACHE["markets"][str(mk.get("event_id"))] = {"marketId": str(mk.get("id"))}
+        need_contracts = [v["marketId"] for v in _SM_CACHE["markets"].values()
+                          if "contracts" not in v]
+        market_to_event = {v["marketId"]: k for k, v in _SM_CACHE["markets"].items()}
+        for s in range(0, len(need_contracts), 50):
+            chunk = need_contracts[s:s + 50]
+            data = _sm_get("/markets/%s/contracts/" % ",".join(chunk))
+            for c in data.get("contracts") or []:
+                ev = market_to_event.get(str(c.get("market_id")))
+                if ev and c.get("slug") in ("home", "draw", "away"):
+                    _SM_CACHE["markets"][ev].setdefault("contracts", {})[c["slug"]] = str(c.get("id"))
+        market_ids = []
+        for e in picked.values():
+            mk = _SM_CACHE["markets"].get(e["id"]) or {}
+            if len(mk.get("contracts") or {}) == 3:
+                market_ids.append(mk["marketId"])
+        quotes = {}
+        for s in range(0, len(set(market_ids)), 50):
+            chunk = list(dict.fromkeys(market_ids))[s:s + 50]
+            quotes.update(_sm_get("/markets/%s/quotes/" % ",".join(chunk)) or {})
+        out = {}
+        for i, e in picked.items():
+            mk = _SM_CACHE["markets"].get(e["id"]) or {}
+            contracts = mk.get("contracts") or {}
+            if len(contracts) != 3:
+                continue
+            bid, offer, qty = {}, {}, {}
+            ok = True
+            for k in ("home", "draw", "away"):
+                q = quotes.get(contracts[k]) or {}
+                bids, offers = q.get("bids") or [], q.get("offers") or []
+                if not bids or not offers:
+                    ok = False
+                    break
+                # price 单位为百分之一百分点：4630 = 46.30% 隐含概率
+                bid[k] = round(bids[0]["price"] / 10000.0, 4)
+                offer[k] = round(offers[0]["price"] / 10000.0, 4)
+                qty[k] = {"bidQty": bids[0].get("quantity"), "offerQty": offers[0].get("quantity")}
+            if not ok:
+                continue
+            mid_raw = {k: (bid[k] + offer[k]) / 2.0 for k in bid}
+            total = sum(mid_raw.values())
+            if not total:
+                continue
+            mid = {k: round(v / total, 4) for k, v in mid_raw.items()}
+            probs = matches[i].get("probs") or {}
+            diff = ({k: round((probs[k] - mid[k]) * 100, 2) for k in mid}
+                    if matches[i].get("isJc") and len(probs) == 3 else None)
+            out[i] = {"eventId": e["id"], "eventName": e["name"], "startUtc": e["startUtc"],
+                      "marketId": mk.get("marketId"), "midProbs": mid,
+                      "bidProbs": bid, "offerProbs": offer,
+                      "spreadPp": {k: round((offer[k] - bid[k]) * 100, 2) for k in bid},
+                      "bestQty": qty, "jcMinusExchPp": diff,
+                      "source": "Smarkets交易所全场胜平负中间价（影子）"}
+        return out
+    except Exception:
+        return {}
+
+_PIN_CACHE = {"ts": 0, "events": []}
+_PIN_ALIAS = {"internazionale": "inter milan", "sporting lisbon": "sporting cp",
+              "wolverhampton": "wolverhampton wanderers",
+              "brighton": "brighton hove albion",
+              "athletic bilbao": "athletic club", "central coast": "central coast mariners"}
+
+def _pin_norm(name):
+    t = _sm_norm(name)
+    return _PIN_ALIAS.get(t, t)
+
+def _pin_events():
+    if time.time() - _PIN_CACHE["ts"] < 3 * 3600 and _PIN_CACHE["events"]:
+        return _PIN_CACHE["events"]
+    events = []
+    try:
+        data = json.loads(fetch_bytes(
+            "https://guest.api.arcadia.pinnacle.com/0.1/sports/29/matchups?withSpecials=false",
+            timeout=20).decode("utf-8", "ignore"))
+        for e in data or []:
+            if e.get("parentId") or e.get("isLive"):
+                continue
+            parts = {x.get("alignment"): x.get("name") for x in e.get("participants") or []}
+            home, away = parts.get("home"), parts.get("away")
+            if not home or not away:
+                continue
+            low = (home + " " + away).lower()
+            if any(k in low for k in ("(corners)", " u23", " ii", " women", "(women)")):
+                continue
+            try:
+                kick_bj = (datetime.strptime(str(e.get("startTime"))[:19], "%Y-%m-%dT%H:%M:%S")
+                           + timedelta(hours=8))
+            except Exception:
+                continue
+            events.append({"id": e.get("id"), "home": _pin_norm(home), "away": _pin_norm(away),
+                           "homeName": home, "awayName": away, "kickBj": kick_bj,
+                           "startUtc": e.get("startTime"),
+                           "league": (e.get("league") or {}).get("name")})
+    except Exception:
+        events = []
+    if events:
+        _PIN_CACHE.update(ts=time.time(), events=events)
+    return _PIN_CACHE["events"]
+
+def _pin_decimal(price):
+    try:
+        price = float(price)
+    except Exception:
+        return None
+    if price == 0:
+        return None
+    return round(1 + (price / 100.0 if price > 0 else 100.0 / abs(price)), 4)
+
+def _pin_one(mid):
+    """抓单场相关盘口，只取本场全场主线（胜平负/亚盘/大小球）。"""
+    try:
+        data = json.loads(fetch_bytes(
+            "https://guest.api.arcadia.pinnacle.com/0.1/matchups/%s/markets/related/straight" % mid,
+            timeout=15).decode("utf-8", "ignore"))
+    except Exception:
+        return None
+    out = {}
+    for mk in data or []:
+        if mk.get("matchupId") != mid or mk.get("period") != 0 or mk.get("isAlternate"):
+            continue
+        prices = {x.get("designation"): x for x in mk.get("prices") or [] if x.get("designation")}
+        limit = None
+        for lim in mk.get("limits") or []:
+            if lim.get("type") == "maxRiskStake":
+                limit = lim.get("amount")
+        if mk.get("type") == "moneyline" and len(prices) == 3:
+            odds = {k: _pin_decimal(prices[k].get("price")) for k in ("home", "draw", "away")
+                    if k in prices}
+            if len(odds) == 3 and all(odds.values()):
+                probs, payout = devig(odds)
+                out["odds"] = odds
+                out["probs"] = {k: round(v, 4) for k, v in probs.items()}
+                out["payout"] = payout
+                out["limitUsd"] = limit
+        elif mk.get("type") == "spread" and "home" in prices and "away" in prices:
+            out["ahLine"] = prices["home"].get("points")
+            out["ahHomeOdds"] = _pin_decimal(prices["home"].get("price"))
+            out["ahAwayOdds"] = _pin_decimal(prices["away"].get("price"))
+            out["ahLimitUsd"] = limit
+        elif mk.get("type") == "total" and "over" in prices and "under" in prices:
+            out["ouLine"] = prices["over"].get("points")
+            out["ouOverOdds"] = _pin_decimal(prices["over"].get("price"))
+            out["ouUnderOdds"] = _pin_decimal(prices["under"].get("price"))
+            out["ouLimitUsd"] = limit
+    return out if out.get("probs") else None
+
+def _pin_prefetch(matches):
+    """批量匹配尖锐盘，返回 {matches下标: pinOdds}；失败返回空。"""
+    try:
+        events = _pin_events()
+        if not events:
+            return {}
+        order = sorted(range(len(matches)),
+                       key=lambda i: (0 if matches[i].get("isJc") else 1,
+                                      matches[i].get("kickoff") or ""))
+        picked = {}
+        for i in order:
+            if len(picked) >= 40 and not matches[i].get("isJc"):
+                continue
+            m = matches[i]
+            if m.get("state") not in (None, "pre"):
+                continue
+            home = _pin_norm(m.get("homeEn") or _FD_ZH.get(m.get("home") or ""))
+            away = _pin_norm(m.get("awayEn") or _FD_ZH.get(m.get("away") or ""))
+            if not home or not away:
+                continue
+            try:
+                kick = datetime.strptime(str(m.get("kickoff"))[:16], "%Y-%m-%d %H:%M")
+            except Exception:
+                continue
+            best = None
+            for e in events:
+                def _match(a, b):
+                    return a and b and (a == b or a in b or b in a)
+                if not (_match(e["home"], home) and _match(e["away"], away)):
+                    continue
+                gap_h = abs((e["kickBj"] - kick).total_seconds()) / 3600.0
+                if gap_h <= 3 and (best is None or gap_h < best[0]):
+                    best = (gap_h, e)
+            if best:
+                picked[i] = best[1]
+        if not picked:
+            return {}
+        from concurrent.futures import ThreadPoolExecutor
+        ids = list(dict.fromkeys(e["id"] for e in picked.values()))
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            fetched = dict(zip(ids, ex.map(_pin_one, ids)))
+        out = {}
+        for i, e in picked.items():
+            pin = fetched.get(e["id"])
+            if not pin:
+                continue
+            probs = matches[i].get("probs") or {}
+            diff = ({k: round((probs[k] - pin["probs"][k]) * 100, 2) for k in pin["probs"]}
+                    if matches[i].get("isJc") and len(probs) == 3 else None)
+            out[i] = dict(pin, matchupId=e["id"], league=e["league"],
+                          homeName=e["homeName"], awayName=e["awayName"],
+                          startUtc=e["startUtc"], jcMinusPinPp=diff,
+                          source="Pinnacle尖锐盘胜平负/亚盘/大小球主线（影子）")
+        return out
+    except Exception:
+        return {}
 def append_snapshots(data):
     """把竞彩在售场次快照追加到 snapshots.jsonl。失败不拖垮面板。"""
     try:
@@ -882,6 +1213,7 @@ def append_snapshots(data):
                 "modelProbsV4": m.get("modelProbsV4"), "modelProbsV4Version": m.get("modelProbsV4Version"),
                 "state": m.get("state"),
                 "homeScore": m.get("homeScore"), "awayScore": m.get("awayScore"),
+                **_event_time_fields(data, m),
             })
         if rows:
             with open(SNAPSHOT_FILE, "a", encoding="utf-8") as f:
@@ -1408,9 +1740,17 @@ def attach_signals(matches):
         if m.get("isJc") or len(detail_ids) < 8:
             detail_ids.add(str(m["espnId"]))
     cov = {"oddsMove": 0, "density": 0, "weather": 0, "distance": 0, "extOdds": 0,
-           "xgForm": 0,
+           "xgForm": 0, "exchangeOdds": 0, "pinOdds": 0,
            "lineup": 0, "injury": 0, "referee": 0, "news": 0, "total": len(matches)}
-    for m in matches:
+    try:
+        exchange_by_idx = _sm_prefetch(matches)
+    except Exception:
+        exchange_by_idx = {}
+    try:
+        pin_by_idx = _pin_prefetch(matches)
+    except Exception:
+        pin_by_idx = {}
+    for idx, m in enumerate(matches):
         try:
             probs = m.get("probs") or {}
             first = FIRST_PROBS.get(m.get("id")) or _SIGNAL_FIRST.get(m.get("id"))
@@ -1476,6 +1816,12 @@ def attach_signals(matches):
                 sig["xgForm"] = None
             if sig.get("xgForm"):
                 cov["xgForm"] += 1
+            sig["exchangeOdds"] = exchange_by_idx.get(idx)
+            if sig.get("exchangeOdds"):
+                cov["exchangeOdds"] += 1
+            sig["pinOdds"] = pin_by_idx.get(idx)
+            if sig.get("pinOdds"):
+                cov["pinOdds"] += 1
             m["signals"] = sig
             parts = []
             if move and any(abs(v) >= 0.5 for v in move.values()):
@@ -1680,7 +2026,8 @@ def append_signals(data):
                 "modelProbsRaw": m.get("modelProbsRaw"), "pick": m.get("pick"),
                 "rating": m.get("rating"), "signals": m.get("signals"), "drawGuard": _draw_guard(m), "modelProbsV4": m.get("modelProbsV4"), "modelProbsV4Version": m.get("modelProbsV4Version"),
                 "state": m.get("state"), "homeScore": m.get("homeScore"),
-                "awayScore": m.get("awayScore")})
+                "awayScore": m.get("awayScore"),
+                **_event_time_fields(data, m)})
         if rows:
             with open(SIGNAL_FILE, "a", encoding="utf-8") as f:
                 for row in rows:
@@ -1869,7 +2216,7 @@ def match_espn(jc, espn_events, used):
         if len(scored) > 1 and name_score(scored[1]) == name_score(best):
             return None                     # 同分歧义，宁缺毋滥
         return best
-    return best if len(cands) == 1 else None   # 时间唯一才接受无名匹配
+    return None   # 队名0命中不猜：禁止跨国盲匹配，挂无参考盘
 
 
 # ---------------------------------------------------------------- 战绩账本自动结算
@@ -1906,26 +2253,44 @@ _LEDGER_LOCK = threading.Lock()
 
 def _save_ledger(entries):
     os.makedirs(DATA_DIR, exist_ok=True)
+    # 防覆写底线：空账本绝不覆盖已有真账本
+    if not entries and os.path.exists(LEDGER_FILE) \
+            and os.path.getsize(LEDGER_FILE) > 2:
+        raise ValueError("refuse to overwrite ledger with empty entries")
     tmp = LEDGER_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(entries, fh, ensure_ascii=False, indent=1)
+    # 备份轮转：覆盖前留一份时间戳备份，保留最近10份
+    if os.path.exists(LEDGER_FILE):
+        try:
+            import shutil, glob as _glob
+            bak = LEDGER_FILE + ".bak-" + now_bj().strftime("%Y%m%d%H%M%S")
+            shutil.copyfile(LEDGER_FILE, bak)
+            for old in sorted(_glob.glob(LEDGER_FILE + ".bak-*"))[:-10]:
+                os.remove(old)
+        except Exception:
+            pass
     os.replace(tmp, LEDGER_FILE)
 
 
 def load_ledger():
+    # 种子仅文件不存在时用；文件存在但损坏/为空/非列表时绝不覆写，
+    # 返回空并保留原文件待人工修复，避免真账本被种子销毁。
+    if not os.path.exists(LEDGER_FILE):
+        entries = [dict(e) for e in LEDGER_SEED]
+        try:
+            _save_ledger(entries)
+        except Exception:
+            pass
+        return entries
     try:
         with open(LEDGER_FILE, encoding="utf-8") as fh:
             entries = json.load(fh)
-        if isinstance(entries, list) and entries:
+        if isinstance(entries, list):
             return entries
     except Exception:
         pass
-    entries = [dict(e) for e in LEDGER_SEED]
-    try:
-        _save_ledger(entries)
-    except Exception:
-        pass
-    return entries
+    return []
 
 
 def ledger_summary(entries):
@@ -1980,7 +2345,7 @@ def _ledger_event(entry, espn_events):
         if len(scored) > 1 and name_score(scored[1]) == name_score(scored[0]):
             return None
         return scored[0]
-    return scored[0] if len(scored) == 1 else None
+    return None   # 队名0命中不猜：挂待结算，禁止盲匹配错结
 
 
 def settle_ledger(espn_events):
@@ -2000,6 +2365,15 @@ def settle_ledger(espn_events):
                 entry.update({"score": "—", "result": "作废", "return": None,
                               "settledAt": now_bj().strftime("%Y-%m-%d %H:%M:%S")})
                 changed = True
+                continue
+            # 竞彩按90分钟结算：加时/点球场ESPN比分含加时进球，
+            # 不自动结，挂待结算并注明需人工核90分钟比分。
+            if any(k in detail for k in ("aet", "pens", "extra time",
+                                         "penalt", "after extra")):
+                note = "加时/点球场，需核90分钟比分后人工结算"
+                if entry.get("settleNote") != note:
+                    entry["settleNote"] = note
+                    changed = True
                 continue
             try:
                 hs, as_ = int(ev["homeScore"]), int(ev["awayScore"])
@@ -2028,8 +2402,11 @@ def build_panel():
     errors = []
     jc_matches = {}
     try:
-        jc_matches = parse_500(fetch_text_gbk(URL_500_MAIN))
-        if not jc_matches:
+        _main_html = fetch_text_gbk(URL_500_MAIN)
+        jc_matches = parse_500(_main_html)
+        if not jc_matches and "暂无赛事信息" not in _main_html \
+                and "总 0 场比赛" not in _main_html:
+            # 页面明示暂无赛事（如圣诞休赛期真无在售）不算抓取故障，不报错
             errors.append("500竞彩主页未解析到场次（可能被拦截或页面改版）")
     except Exception as exc:
         errors.append("500竞彩主页抓取失败: %s" % exc)
@@ -2324,7 +2701,7 @@ class PanelStore:
                     if _m.get("explain"): _m["explain"]=_m["explain"][:2]
                 _ms.append({k:v for k,v in _m.items() if v not in (None,"",[],{}) or k in ("odds","probs")})
             data["matches"]=_ms
-            data["panelVersion"] = "2026-12-21-oss3"
+            data["panelVersion"] = "2026-12-22-oss4"
             data["lastError"] = self.last_error
             data["refreshing"] = self.refreshing
             data["ageSec"] = int(self.age() or 0)

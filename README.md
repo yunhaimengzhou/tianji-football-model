@@ -14,7 +14,7 @@
    - 仅使用 **Python 3 标准库**（无需显卡、无需第三方依赖、不含任何密钥），开箱即跑。
    - 自动采集在售竞彩五玩法 SP（胜平负 / 让球 / 比分 / 总进球 / 半全场）与 ESPN / DraftKings 参考盘，每 10 分钟写入 `snapshots.jsonl` 与 `signals.jsonl`（500MB 按时间戳归档不覆写），并支持自动赛果结算账本。
    - 3 项盘采用加法去水修正热门-冷门偏差（FLB），多项盘（比分/总进球/半全场）采用乘法归一避免地板失真；纯模型概率（`modelProbsRaw`）与信号修正并行留档，不改写主推星级与评级。
-   - 后台影子数据源共 12 个：竞彩 SP 五玩法、ESPN 参考盘、ESPN 近况排名积分榜、ESPN 首发伤停阵型、ESPN 新闻舆情、ESPN 直播比分事件轨迹、Open-Meteo 天气、赔率异动快照自采、同奖组合历史表、ESPN 球队技术统计、football-data.co.uk 外盘共识赔率（`extOdds`，竞彩与外盘错位）、football-data.co.uk 本赛季逐场 xG/射门/裁判滚动特征（`xgForm`）。新源只进后台影子记录，不改主推与账本。
+   - 后台影子数据源共 14 个：竞彩 SP 五玩法、ESPN 参考盘、ESPN 近况排名积分榜、ESPN 首发伤停阵型、ESPN 新闻舆情、ESPN 直播比分事件轨迹、Open-Meteo 天气、赔率异动快照自采、同奖组合历史表、ESPN 球队技术统计、football-data.co.uk 外盘共识赔率（`extOdds`，竞彩与外盘错位）、football-data.co.uk 本赛季逐场 xG/射门/裁判滚动特征（`xgForm`）、Smarkets 交易所盘口（`exchangeOdds`）、Pinnacle 尖锐盘（`pinOdds`，竞彩与尖锐盘错位）。新源只进后台影子记录，不改主推与账本。
    - 防平提示：模型平局概率 ≥28% 的竞彩卡片标注「防平」（保险提示，不是价值信号），触发情况以 `drawGuard` 影子记录。
    - v4b 临场版影子（2026-12-21 加法基准重训）：`modelProbsV4` + `modelProbsV4Version=v4b-additive-20261221` 与现模型同场并行落快照/信号日志，面板不展示、不改主推。旧 v4 乘法基准口径错配已更正（见下），影子重新起算、旧记录不混池。
 

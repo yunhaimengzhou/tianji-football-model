@@ -45,9 +45,9 @@
 ## 产出与复现
 
 - 脚本：`training/data/train_v4.py`（已重写为 v4b 训练；不再写死 `package/model_coefficients.json`）。在该目录 `python3 train_v4.py` 全量重跑约 45 秒（numpy+scipy）；`--check-only` 只校验数据路径。仓库版把脚本放 `training/`、数据放 `training/data/`（需含 `dataset_v4_clean.csv` 与 `data_old/`、`data_v2/`），运行 `TIANJI_MODEL_DATA_DIR=training/data python3 training/train_v4.py --out-dir training`，或用 `--data-dir` 参数。
-- 候选系数：`hidden_files/model/model_coefficients_v4b.json`（全量 56,366 场重训版；含可直接替换 server.py `V4_CLOSE_MODEL` 的系数块、特征公式、联赛组映射、训练口径与诚实结论字段；版本标记建议 `v4b-additive-20261221`）。**仅候选，本次未部署、未改 server.py。**
-- 原始结果：`hidden_files/model/results_v4b.json`（逐折指标、校准分箱、L2 选择表、bootstrap 对比）。
-- 本报告：`files/模型训练报告_2026-12-21_v4b.md`；旧报告 `files/模型训练报告_2026-12-19.md` 已在顶部加更正提示段指向本报告（其产出路径经核对无误：`files/tianji-model.zip` 存在，`hidden_files/model/` 相对 `goals/vps/` 正确）。
+- 候选系数：`models/model_coefficients_v4b.json`（全量 56,366 场重训版；含可直接替换 server.py `V4_CLOSE_MODEL` 的系数块、特征公式、联赛组映射、训练口径与诚实结论字段；版本标记建议 `v4b-additive-20261221`）。**仅候选，本次未部署、未改 server.py。**
+- 原始结果：`models/results_v4b.json`（未入库，本地留档）（逐折指标、校准分箱、L2 选择表、bootstrap 对比）。
+- 本报告：`docs/training_report_v4b.md`；旧报告见 `docs/training_report_v4.md`，已加更正提示指向本报告。
 
 ## 下一步（等维护者拍板）
 
