@@ -927,6 +927,8 @@ def _sm_events():
     except Exception:
         events = []
     if events:
+        if len(_SM_CACHE["markets"]) > 2000:  # 长跑清理完场事件缓存防内存膨胀
+            _SM_CACHE["markets"] = {}
         _SM_CACHE.update(ts=time.time(), events=events)
     return _SM_CACHE["events"]
 
@@ -947,8 +949,8 @@ def _sm_prefetch(matches):
             m = matches[i]
             if m.get("state") not in (None, "pre"):
                 continue
-            home = _sm_norm(m.get("homeEn") or _FD_ZH.get(m.get("home") or ""))
-            away = _sm_norm(m.get("awayEn") or _FD_ZH.get(m.get("away") or ""))
+            home = _sm_norm(m.get("homeEn") or _FD_ZH.get(m.get("home") or "") or CN2EN.get(m.get("home") or ""))
+            away = _sm_norm(m.get("awayEn") or _FD_ZH.get(m.get("away") or "") or CN2EN.get(m.get("away") or ""))
             if not home or not away:
                 continue
             try:
@@ -1097,6 +1099,8 @@ def _pin_one(mid):
     for mk in data or []:
         if mk.get("matchupId") != mid or mk.get("period") != 0 or mk.get("isAlternate"):
             continue
+        if mk.get("status") not in (None, "open"):  # 关盘/已结算旧赔率不覆盖开盘主线
+            continue
         prices = {x.get("designation"): x for x in mk.get("prices") or [] if x.get("designation")}
         limit = None
         for lim in mk.get("limits") or []:
@@ -1139,8 +1143,8 @@ def _pin_prefetch(matches):
             m = matches[i]
             if m.get("state") not in (None, "pre"):
                 continue
-            home = _pin_norm(m.get("homeEn") or _FD_ZH.get(m.get("home") or ""))
-            away = _pin_norm(m.get("awayEn") or _FD_ZH.get(m.get("away") or ""))
+            home = _pin_norm(m.get("homeEn") or _FD_ZH.get(m.get("home") or "") or CN2EN.get(m.get("home") or ""))
+            away = _pin_norm(m.get("awayEn") or _FD_ZH.get(m.get("away") or "") or CN2EN.get(m.get("away") or ""))
             if not home or not away:
                 continue
             try:
@@ -1546,8 +1550,8 @@ def _fd_odds(m):
     rows = _fd_rows()
     if not rows:
         return None
-    home = _fd_norm(m.get("homeEn") or _FD_ZH.get(m.get("home") or ""))
-    away = _fd_norm(m.get("awayEn") or _FD_ZH.get(m.get("away") or ""))
+    home = _fd_norm(m.get("homeEn") or _FD_ZH.get(m.get("home") or "") or CN2EN.get(m.get("home") or ""))
+    away = _fd_norm(m.get("awayEn") or _FD_ZH.get(m.get("away") or "") or CN2EN.get(m.get("away") or ""))
     if not home or not away:
         return None
     def _match(a, b):
@@ -2701,7 +2705,7 @@ class PanelStore:
                     if _m.get("explain"): _m["explain"]=_m["explain"][:2]
                 _ms.append({k:v for k,v in _m.items() if v not in (None,"",[],{}) or k in ("odds","probs")})
             data["matches"]=_ms
-            data["panelVersion"] = "2026-12-22-oss4"
+            data["panelVersion"] = "2026-12-22-oss5"
             data["lastError"] = self.last_error
             data["refreshing"] = self.refreshing
             data["ageSec"] = int(self.age() or 0)
