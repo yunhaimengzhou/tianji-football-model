@@ -15,8 +15,9 @@
    - 自动采集在售竞彩五玩法 SP（胜平负 / 让球 / 比分 / 总进球 / 半全场）与 ESPN / DraftKings 参考盘，每 10 分钟写入 `snapshots.jsonl` 与 `signals.jsonl`（500MB 按时间戳归档不覆写），并支持自动赛果结算账本。
    - 3 项盘采用加法去水修正热门-冷门偏差（FLB），多项盘（比分/总进球/半全场）采用乘法归一避免地板失真；纯模型概率（`modelProbsRaw`）与信号修正并行留档，不改写主推星级与评级。
    - 后台影子数据源共 14 个：竞彩 SP 五玩法、ESPN 参考盘、ESPN 近况排名积分榜、ESPN 首发伤停阵型、ESPN 新闻舆情、ESPN 直播比分事件轨迹、Open-Meteo 天气、赔率异动快照自采、同奖组合历史表、ESPN 球队技术统计、football-data.co.uk 外盘共识赔率（`extOdds`，竞彩与外盘错位）、football-data.co.uk 本赛季逐场 xG/射门/裁判滚动特征（`xgForm`）、Smarkets 交易所盘口（`exchangeOdds`）、Pinnacle 尖锐盘（`pinOdds`，竞彩与尖锐盘错位）。新源只进后台影子记录，不改主推与账本。
-   - 防平提示：模型平局概率 ≥28% 的竞彩卡片标注「防平」（保险提示，不是价值信号），触发情况以 `drawGuard` 影子记录。
-   - v4b 临场版影子（2026-12-21 加法基准重训）：`modelProbsV4` + `modelProbsV4Version=v4b-additive-20261221` 与现模型同场并行落快照/信号日志，面板不展示、不改主推。旧 v4 乘法基准口径错配已更正（见下），影子重新起算、旧记录不混池。
+   - 防平提示：基准平局概率 ≥28% 的竞彩卡片标注「防平」（保险提示，不是价值信号），触发情况以 `drawGuard` 影子记录。
+   - v4b 临场版影子（2026-12-21 加法基准重训）：`modelProbsV4` + `modelProbsV4Version=v4b-additive-20261221` 同场并行落快照/信号日志，面板不展示、不改主推、不转正。旧 v4 乘法基准口径错配已更正（见下），影子重新起算、旧记录不混池。
+   - 三层对照（2026-12-22）：展示概率与价值差为**纯加法去水基准**；v3 因训练/推理去水口径不一致退出正式展示、冻结存档后台对照（`modelProbsV3`）；v4b 影子持续验证。三项赔率缺任一项时不出概率/评级（标「数据不全·观望」），账本结算严格 ID+日期匹配防错配，停售/开赛场次不进主推与价值榜。
 
 ---
 
@@ -116,8 +117,15 @@ cd training
 python3 train_v1.py
 python3 train_v2.py
 python3 train_v3.py
+# 清洗数据集：dataset_v3.csv -> dataset_v4_clean.csv（剔22行脏数据+加法去水重算）
+python3 clean_dataset_v4.py --in data/dataset_v3.csv --out data/dataset_v4_clean.csv
 # v4b 重训：数据目录需含 dataset_v4_clean.csv 与 data_old/、data_v2/ 原始 CSV
+TIANJI_MODEL_DATA_DIR=data python3 train_v4.py --check-only   # 数据校验（硬断言）
 TIANJI_MODEL_DATA_DIR=data python3 train_v4.py --out-dir .
+# 晋级门禁冒烟（输入须含 match_id/settled/isPreCutoff，去重+独立比赛日校验）
+python3 gate_smoke.py
+# 数据质量统计（缺失/重复/错配/采集成功率，只读）
+python3 data_quality.py --data-dir ../data
 python3 national_team.py
 ```
 

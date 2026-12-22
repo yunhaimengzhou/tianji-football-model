@@ -2,7 +2,9 @@
 """极简晋级门禁+冒烟（2026-12-21拍板，流程框架到此为止）。
 门禁固定断言：竞彩真实已结算>=300场（目标300~500）+ 相对纯加法去水
 按比赛日配对Bootstrap 95%CI严格>0 + 分月/分联赛窗口(n>=30)不劣化
-(窗口平均增益>=-0.005)。输入逐场 dict: date,league,ll_cand,ll_base。
+(窗口平均增益>=-0.005)。输入逐场 dict: match_id,date,league,ll_cand,ll_base,settled,isPreCutoff。
+2026-12-22评审④：match_id去重断言+独立比赛日>=30+结算/截点校验，
+防同场复制凑样本误导门禁。
 核心任务是面板稳跑攒真实竞彩样本，本脚本纯离线不接线上。"""
 import random, collections, os
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -26,8 +28,17 @@ def smoke():
     assert abs(p[0] - mult[0]) < 0.05, (p, mult)
     print("冒烟通过: 空数据报错/payout=1.5拦截/赔率<=1拦截/深热门1.25去水%.3f(乘法%.3f)" % (p[0], mult[0]))
 
-def gate(rows, min_n=300, seed=20261221):
+def gate(rows, min_n=300, seed=20261221, min_days=30):
     if not rows: raise ValueError("空数据")
+    for r in rows:
+        for k in ("match_id", "date", "league", "ll_cand", "ll_base",
+                  "settled", "isPreCutoff"):
+            if r.get(k) is None: raise ValueError("门禁输入缺字段 %s" % k)
+        if not r["settled"]: raise ValueError("未结算样本不得进门禁")
+        if not r["isPreCutoff"]: raise ValueError("非停售前截点样本不得进门禁")
+    ids = [str(r["match_id"]) for r in rows]
+    if len(set(ids)) != len(ids):
+        raise ValueError("重复match_id: %d行仅%d场独立比赛" % (len(ids), len(set(ids))))
     gain = [r["ll_base"] - r["ll_cand"] for r in rows]
     by_day = collections.defaultdict(list)
     for r, g in zip(rows, gain): by_day[r["date"]].append(g)
@@ -42,9 +53,9 @@ def gate(rows, min_n=300, seed=20261221):
         for r, g in zip(rows, gain): w[r["date"][:7] if key == "month" else r["league"]].append(g)
         bad_win += ["%s:%s n=%d gain=%.5f" % (key, k, len(v), sum(v)/len(v))
                     for k, v in w.items() if len(v) >= 30 and sum(v)/len(v) < -0.005]
-    ok = len(rows) >= min_n and ci[0] > 0 and not bad_win
-    print("门禁%s: n=%d 平均增益=%.5f 配对Bootstrap95%%CI=[%.5f,%.5f] 劣化窗口=%s"
-          % ("通过" if ok else "不过", len(rows), sum(gain)/len(gain), ci[0], ci[1], bad_win[:5] or "无"))
+    ok = len(rows) >= min_n and len(days) >= min_days and ci[0] > 0 and not bad_win
+    print("门禁%s: n=%d 独立比赛日=%d 平均增益=%.5f 配对Bootstrap95%%CI=[%.5f,%.5f] 劣化窗口=%s"
+          % ("通过" if ok else "不过", len(rows), len(days), sum(gain)/len(gain), ci[0], ci[1], bad_win[:5] or "无"))
     return ok
 
 def v4b_oof_rows():
@@ -62,8 +73,10 @@ def v4b_oof_rows():
         model = tv.fit(X[tr], p_close[tr], y[tr], 1.0)
         ll_c = tv.per_match_ll(tv.predict(model, X[te], p_close[te]), y[te])
         ll_b = tv.per_match_ll(p_close[te], y[te])
-        rows += [{"date": r["date"], "league": r["league"],
-                  "ll_cand": float(a), "ll_base": float(b)}
+        rows += [{"match_id": "%s|%s|%s|%s" % (r["date"], r["league"], r["home"], r["away"]),
+                  "date": r["date"], "league": r["league"],
+                  "ll_cand": float(a), "ll_base": float(b),
+                  "settled": True, "isPreCutoff": True}
                  for r, a, b in zip([data["rows"][i] for i in np.where(te)[0]], ll_c, ll_b)]
     return rows
 

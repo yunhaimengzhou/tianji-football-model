@@ -617,10 +617,13 @@ def _load_first_probs():
 
 
 def shadow_probs(m):
-    """计算天机模型概率与 edge，写入 m['modelProbs']/m['modelEdge']。"""
+    """展示概率与价值差（2026-12-22评审：v3训练乘法去水/在线加法输入
+    口径不一致，退出正式展示冻结存档；展示改纯加法去水基准，
+    v3概率只写 m['modelProbsV3'] 进快照/信号后台对照，v4b继续影子）。"""
     probs, odds = m.get("probs") or {}, m.get("odds") or {}
     if len(probs) < 3 or not all(odds.get(k) for k in ("home", "draw", "away")):
         m["modelProbs"] = None
+        m["modelProbsV3"] = None
         m["modelEdge"] = None
         m["modelBestEdge"] = None
         m["valueTip"] = None
@@ -655,9 +658,11 @@ def shadow_probs(m):
     keys = ("home", "draw", "away")
     # 线上部分历史特征缺失填均值，模型权重由 0.8 收缩至 0.5 向去水基准靠拢。
     w_model, _w_poi, w_base = 0.5, 0.0, 0.5
-    model = {k: round((w_model * (exps[i] / tot) + w_base * probs[k])
-                       / (w_model + w_base), 4)
-             for i, k in enumerate(keys)}
+    v3 = {k: round((w_model * (exps[i] / tot) + w_base * probs[k])
+                    / (w_model + w_base), 4)
+          for i, k in enumerate(keys)}
+    m["modelProbsV3"] = v3            # 冻结存档，后台对照，不进展示
+    model = {k: round(probs[k], 4) for k in keys}   # 纯加法去水基准
     m["modelProbs"] = model
     m["modelEdge"] = {k: round(model[k] * odds[k] - 1, 4) for k in keys}
     best = max(keys, key=lambda k: m["modelEdge"][k])
@@ -1213,6 +1218,7 @@ def append_snapshots(data):
                 "pick": m.get("pick"),
                 "modelProbs": m.get("modelProbs"),
                 "modelProbsRaw": m.get("modelProbsRaw"),
+                "modelProbsV3": m.get("modelProbsV3"),
                 "modelEdge": m.get("modelEdge"), "drawGuard": _draw_guard(m),
                 "modelProbsV4": m.get("modelProbsV4"), "modelProbsV4Version": m.get("modelProbsV4Version"),
                 "state": m.get("state"),
@@ -1935,32 +1941,10 @@ def attach_signals(matches):
             m["signalAdjPp"] = adj
             sig["signalAdjPp"] = adj
             sig["motivation"]["drawAdjPp"] = round(draw_adj, 2)
-            # 因果修正真正进入天机概率（此前只展示文字），再重算价值差。
+            # 因果修正只作后台记录（signalAdjPp/causalText），不再改写
+            # 展示的纯加法去水基准概率与价值差（2026-12-22 v3退出展示）。
             if m.get("modelProbs"):
-                m["modelProbsRaw"] = dict(m["modelProbs"])  # 纯模型概率留档，信号修正只进综合层
-            if m.get("modelProbs") and (adj or draw_adj):
-                mp = dict(m["modelProbs"])
-                mp["home"] = max(0.01, mp["home"] + adj / 100)
-                mp["away"] = max(0.01, mp["away"] - adj / 100)
-                mp["draw"] = max(0.01, mp["draw"] + draw_adj / 100)
-                tot = sum(mp.values())
-                m["modelProbs"] = {k: round(v / tot, 4) for k, v in mp.items()}
-                odds = m.get("odds") or {}
-                if all(odds.get(k) for k in mp):
-                    m["modelEdge"] = {k: round(m["modelProbs"][k] * odds[k] - 1, 4)
-                                      for k in mp}
-                    best = max(mp, key=lambda k: m["modelEdge"][k])
-                    m["modelBestEdge"] = {"key": best, "label": PICK_LABEL[best],
-                                          "edge": m["modelEdge"][best]}
-                    be = m["modelEdge"][best]
-                    kind = "candidate" if be > -0.02 else "none" if be < -0.08 else "weak"
-                    text = ("价值候选：%s 赔率%.2f 价值差%+.1f%%" % (PICK_LABEL[best], odds[best], be * 100)
-                            if kind == "candidate" else
-                            "无价值·观望（最高价值差%+.1f%%）" % (be * 100) if kind == "none" else
-                            "价值不足·谨慎（最高价值差%+.1f%%）" % (be * 100))
-                    m["valueTip"] = {"kind": kind, "key": best,
-                                     "label": PICK_LABEL[best], "odds": odds[best],
-                                     "edge": be, "text": text}
+                m["modelProbsRaw"] = dict(m["modelProbs"])  # 基准概率留档
             # 让球价值：比分盘去水概率推导让球结果，叠加因果修正一半权重。
             try:
                 hc = m.get("handicap") or 0
@@ -2027,7 +2011,7 @@ def append_signals(data):
                 "league": m.get("league"), "home": m.get("home"), "away": m.get("away"),
                 "kickoff": m.get("kickoff"), "probs": m.get("probs"),
                 "modelProbs": m.get("modelProbs"),
-                "modelProbsRaw": m.get("modelProbsRaw"), "pick": m.get("pick"),
+                "modelProbsRaw": m.get("modelProbsRaw"), "modelProbsV3": m.get("modelProbsV3"), "pick": m.get("pick"),
                 "rating": m.get("rating"), "signals": m.get("signals"), "drawGuard": _draw_guard(m), "modelProbsV4": m.get("modelProbsV4"), "modelProbsV4Version": m.get("modelProbsV4Version"),
                 "state": m.get("state"), "homeScore": m.get("homeScore"),
                 "awayScore": m.get("awayScore"),
@@ -2044,12 +2028,17 @@ def append_signals(data):
 def enrich(m, espn=None):
     """给一场比赛补齐概率/评级/讲解等展示字段。m 就地修改并返回。"""
     odds = {k: v for k, v in (m.get("odds") or {}).items() if v}
-    probs, payout = devig(odds)
+    # 三项盘完整性（2026-12-22评审①）：缺任一项禁止按两项归一化虚高评级
+    _three = ("home", "draw", "away")
+    m["oddsIncomplete"] = bool(odds) and not all(
+        (odds.get(k) or 0) > 1 for k in _three)
+    probs, payout = ({}, None) if m["oddsIncomplete"] else devig(odds)
     m["probs"] = {k: round(v, 4) for k, v in probs.items()}
     m["payoutRate"] = payout
 
-    ref_probs, _ = devig({k: v for k, v in (m.get("refOdds") or {}).items()
-                          if v}) if m.get("refOdds") else ({}, None)
+    _ref = {k: v for k, v in (m.get("refOdds") or {}).items() if v}
+    ref_probs, _ = (devig(_ref) if all((_ref.get(k) or 0) > 1 for k in _three)
+                    else ({}, None))
     m["refProbs"] = {k: round(v, 4) for k, v in ref_probs.items()}
 
     pick = max(probs, key=probs.get) if probs else None
@@ -2061,6 +2050,8 @@ def enrich(m, espn=None):
     disagree = m["sourceAgree"] is False
     p_pick = probs.get(pick, 0) if pick else 0
     m["rating"] = rating_of(p_pick, disagree) if pick else "观望"
+    if m.get("oddsIncomplete"):
+        m["rating"] = "数据不全·观望"
     m["confidence"] = stars_of(p_pick, disagree) if pick else 1
     rest = sorted((k for k in probs if k != pick),
                   key=lambda k: -probs[k])
@@ -2068,8 +2059,9 @@ def enrich(m, espn=None):
     m["coverLabel"] = ("防" + PICK_LABEL[rest[0]][0]) if rest else ""
 
     # 让球概率（供串关理论命中率）
-    h_probs, _ = devig({k: v for k, v in
-                        (m.get("handicapOdds") or {}).items() if v})
+    _hodd = {k: v for k, v in (m.get("handicapOdds") or {}).items() if v}
+    h_probs, _ = (devig(_hodd) if all((_hodd.get(k) or 0) > 1 for k in _three)
+                  else ({}, None))
     m["handicapProbs"] = {k: round(v, 4) for k, v in h_probs.items()}
 
     # 总进球：优先竞彩总进球 SP，其次 ESPN 大小盘
@@ -2316,21 +2308,25 @@ def ledger_summary(entries):
 def _ledger_event(entry, espn_events):
     """为待结算条目匹配 ESPN 赛果：espnId 优先，其次英文队名，
     再次开球时间±5分钟+中文队名映射；歧义返回 None 不猜。"""
+    kick = entry.get("kickoff") or ""
+    try:
+        kt = datetime.strptime(kick, "%Y-%m-%d %H:%M").replace(tzinfo=BJ)
+    except Exception:
+        kt = None
     eid = entry.get("espnId")
     if eid:
         for ev in espn_events:
             if str(ev.get("espnId")) == str(eid):
                 return ev
+        return None   # 已有ID不在抓取列表：挂待结算，禁止降级队名匹配错结
     he, ae = entry.get("homeEn"), entry.get("awayEn")
-    if he and ae:
+    if he and ae and kt is not None:
         hits = [ev for ev in espn_events
-                if ev.get("homeEn") == he and ev.get("awayEn") == ae]
+                if ev.get("homeEn") == he and ev.get("awayEn") == ae
+                and abs((ev["kickoffBj"] - kt).total_seconds()) <= 86400]
         if len(hits) == 1:
             return hits[0]
-    kick = entry.get("kickoff") or ""
-    try:
-        kt = datetime.strptime(kick, "%Y-%m-%d %H:%M").replace(tzinfo=BJ)
-    except Exception:
+    if kt is None:
         return None
     cands = [ev for ev in espn_events
              if abs((ev["kickoffBj"] - kt).total_seconds()) <= 300]
@@ -2385,8 +2381,9 @@ def settle_ledger(espn_events):
                 continue
             outcome = "主胜" if hs > as_ else "客胜" if hs < as_ else "平局"
             hit = entry.get("pick") == outcome
+            if not entry.get("espnId"):
+                entry["espnId"] = ev.get("espnId")   # 不覆写已有ID
             entry.update({
-                "espnId": ev.get("espnId"),
                 "score": "%d-%d" % (hs, as_),
                 "result": "命中" if hit else "未中",
                 "return": round(100 * float(entry.get("sp") or 0), 2) if hit else 0,
@@ -2399,6 +2396,24 @@ def settle_ledger(espn_events):
                 pass
         return entries
 
+
+
+def _data_quality(matches, ledger_entries, errors):
+    """轻量数据质量监控（后台统计，不新增展示）：缺失/重复/错配/采集。"""
+    jc = [m for m in matches if m.get("isJc")]
+    ids = [str(m.get("id")) for m in matches]
+    espn_ids = [str(e.get("espnId")) for e in ledger_entries if e.get("espnId")]
+    settled = [e for e in ledger_entries if e.get("result") in ("命中", "未中")]
+    return {
+        "jcTotal": len(jc),
+        "oddsIncomplete": sum(1 for m in jc if m.get("oddsIncomplete")),
+        "oddsMissing": sum(1 for m in jc if not m.get("odds")),
+        "espnUnmatched": sum(1 for m in jc if not m.get("espnId")),
+        "dupMatchIds": len(ids) - len(set(ids)),
+        "ledgerTotal": len(ledger_entries), "ledgerSettled": len(settled),
+        "ledgerDupEspnIds": len(espn_ids) - len(set(espn_ids)),
+        "fetchErrors": len(errors or []),
+    }
 
 
 def build_panel():
@@ -2473,11 +2488,16 @@ def build_panel():
                 "homeScore": ev["homeScore"], "awayScore": ev["awayScore"],
             })
         else:
+            try:
+                _kt = datetime.strptime(jc["kickoff"], "%Y-%m-%d %H:%M")
+                _st = "pre" if _kt > now_bj().replace(tzinfo=None) else "in"
+            except Exception:
+                _st = "pre"
             jc.update({"espnId": None, "statusDetail": "",
                        "liveEvents": [], "liveStats": {},
                        "homeEn": "", "awayEn": "", "homeForm": "",
                        "awayForm": "", "homeRecord": "", "awayRecord": "",
-                       "refOdds": None, "state": "pre", "clock": "",
+                       "refOdds": None, "state": _st, "clock": "",
                        "homeScore": None, "awayScore": None})
         matches.append(enrich(jc, ev))
 
@@ -2534,8 +2554,23 @@ def build_panel():
     # 选定后写入 hero_pin.json 锁定，场次开赛/停售后才重选。
     sale_days = sorted({m["dayKey"] for m in matches if m["isJc"]})
     hero_day = sale_days[0] if sale_days else today.isoformat()
+    _now = now_bj().replace(tzinfo=None)
+    def _pre_sale(m):
+        """主推/价值榜候选：未停售且未开赛（2026-12-22评审③）。"""
+        if m.get("state") != "pre":
+            return False
+        for key, fmt in (("buyEndTime", "%Y-%m-%d %H:%M:%S"),
+                         ("kickoff", "%Y-%m-%d %H:%M")):
+            v = m.get(key)
+            if v:
+                try:
+                    if datetime.strptime(str(v)[:19], fmt) <= _now:
+                        return False
+                except Exception:
+                    pass
+        return True
     cands = [m for m in matches
-             if m["dayKey"] == hero_day and m.get("state") == "pre"]
+             if m["dayKey"] == hero_day and _pre_sale(m)]
 
     def hero_key(m):
         prob = (m.get("probs") or {}).get(m.get("pick")) or 0
@@ -2568,7 +2603,7 @@ def build_panel():
                 json.dump({"day": hero_day, "id": hero_id}, fh)
         except Exception:
             pass
-    value_cands = [m for m in matches if m["isJc"] and m.get("state") == "pre"
+    value_cands = [m for m in matches if m["isJc"] and _pre_sale(m)
                    and m.get("modelBestEdge")]
     value_cands.sort(key=lambda m: -m["modelBestEdge"]["edge"])
     value_board = [{
@@ -2591,6 +2626,7 @@ def build_panel():
         "refCount": sum(1 for m in matches if not m["isJc"]),
         "espnCount": len(espn_events),
         "signalCoverage": signal_coverage,
+        "dataQuality": _data_quality(matches, ledger_entries, errors),
         "ledger": ledger_entries,
         "ledgerSummary": ledger_summary(ledger_entries),
         "errors": errors,
@@ -2697,7 +2733,7 @@ class PanelStore:
             _ms=[]
             for _m in data.get("matches",[]):
                 _m=dict(_m)
-                _m.pop("signals",None); _m.pop("modelEdge",None); _m.pop("modelProbsV4",None); _m.pop("modelProbsV4Version",None)
+                _m.pop("signals",None); _m.pop("modelEdge",None); _m.pop("modelProbsV3",None); _m.pop("modelProbsV4",None); _m.pop("modelProbsV4Version",None)
                 _m.pop("venueCity",None); _m.pop("venueCountry",None)
                 if not _m.get("isJc"):
                     _m.pop("valueTip",None)
@@ -2705,7 +2741,7 @@ class PanelStore:
                     if _m.get("explain"): _m["explain"]=_m["explain"][:2]
                 _ms.append({k:v for k,v in _m.items() if v not in (None,"",[],{}) or k in ("odds","probs")})
             data["matches"]=_ms
-            data["panelVersion"] = "2026-12-22-oss5"
+            data["panelVersion"] = "2026-12-22-oss6"
             data["lastError"] = self.last_error
             data["refreshing"] = self.refreshing
             data["ageSec"] = int(self.age() or 0)
@@ -3146,9 +3182,9 @@ footer{max-width:920px;margin:0 auto;padding:6px 14px 30px;font-size:12px;color:
 <section class="panel" id="p-about">
 <div class="card info">
 <p><b>怎么看</b>：推荐页只显示体彩在售场次。主推是最可能方向，星越多越稳；价值差看赔率划不划算，两者不是一回事。</p>
-<p><b>价值差</b>：价值差＝天机概率×赔率－1。大于0是价值候选，－2%～0接近合理，－8%以下观望。例：概率56%、赔率1.70，价值差约－4.8%，长期每投100约亏4.8。热门低赔容易中但价值为负，不适合串关。</p>
+<p><b>价值差</b>：价值差＝基准概率（赔率加法去水）×赔率－1。大于0是价值候选，－2%～0接近合理，－8%以下观望。例：概率56%、赔率1.70，价值差约－4.8%，长期每投100约亏4.8。热门低赔容易中但价值为负，不适合串关。</p>
 <p><b>让球价值</b>：同理算让球盘，方向是让球后的主胜/平/客胜，串关选让球时参考。</p>
-<p><b>天机模型</b>：赔率去水概率为地基，再用战意（保级/争冠/欧战）、近5场、赛程密度、首发伤停、赔率异动、杯赛爆冷风险小幅修正，单场上限4.5个百分点。因果只在后台算，不在卡片展示；与主推冲突仅记录不降星。模型影子验证中，不改账本主推。</p>
+<p><b>基准与影子模型</b>：卡片展示的概率与价值差均为纯加法去水基准。旧v3模型因训练/推理口径不一致已退出展示、冻结存档后台对照；v4b继续影子运行验证，尚未证明增量、不转正、不展示。因果信号只在后台记录，不改展示概率与账本主推。</p>
 <p><b>防平</b>：平局概率高（28%以上）的场次卡片会标「防平」。防平是买保险、不是有价值：串关避开或双选防一手，单买平长期期望仍为负。</p>
 <p><b>数据</b>：面板精简展示，后台全量收集：体彩SP每10分钟快照、参考盘、排名近况、首发伤停、新闻、天气距离、直播沙盘轨迹。抓不到如实暂无，不编造，不用内幕传闻。</p>
 <p><b>直播/赔率</b>：直播只播体彩场次沙盘；赔率页是竞彩与参考盘概率对比，快照攒够后显示真实走势。</p>
@@ -3257,7 +3293,7 @@ function jcPlays(m){
 function card(m){
  const odds=['home','draw','away'].map(k=>`<div class="odd ${isSel(m.id,'spf',k)?'sel':''}" onclick="toggleSel('${m.id}','spf','${k}')"><span>${LBL[k]}</span><b>${m.odds?.[k]??'--'}</b><span>概率 ${pct(m.probs?.[k])}</span></div>`).join('');
  const mp=m.modelProbs, be=m.modelBestEdge;
- const shadow=mp?`<div class="shadow">天机模型：主胜 ${pct(mp.home)} 平 ${pct(mp.draw)} 客胜 ${pct(mp.away)}${be?` · 最高价值差 ${(be.edge*100).toFixed(1)}%（${be.label}）`:''}（天机验证中，不影响推荐）${m.signalText?`<br>公开信号：${esc(m.signalText)}（影子记录）`:''}</div>`:'';
+ const shadow=mp?`<div class="shadow">基准概率（加法去水）：主胜 ${pct(mp.home)} 平 ${pct(mp.draw)} 客胜 ${pct(mp.away)}${be?` · 最高价值差 ${(be.edge*100).toFixed(1)}%（${be.label}）`:''}${m.signalText?`<br>公开信号：${esc(m.signalText)}（影子记录）`:''}</div>`:'';
  const vt=(m.isJc?((m.valueTip?`<div class="valueTip ${esc(m.valueTip.kind)}">${esc(m.valueTip.text)}</div>`:'<div class="valueTip none">无胜平负盘·仅让球，价值差暂无</div>')+(m.rqValueTip?`<div class="valueTip ${m.rqValueTip.edge>-0.02?'candidate':'weak'}">${esc(m.rqValueTip.text)}</div>`:'')):'');
  const dg=(m.isJc&&mp&&mp.draw>=0.28&&m.odds?.draw)?`<div class="valueTip drawGuard">防平：平局概率 ${pct(mp.draw)} · 平SP ${Number(m.odds.draw).toFixed(2)}</div>`:'';
  const scores=(m.scoreTop3||[]).map(s=>`<span class="scoreCap"><b>${esc(s.label)}</b><span>赔率 ${Number(s.odds).toFixed(2)}</span></span>`).join('');
@@ -3273,7 +3309,8 @@ function card(m){
  ${scores?`<div class="scoreTop"><span class="scoreTopLab">比分前三</span>${scores}</div>`:''}</div>${jcPlays(m)}${(m.explain&&m.explain.length)?`<details class="explain"><summary>智能讲解：为什么主推${esc(m.pickLabel||'')}、要防什么</summary>${m.explain.map(e=>`<p>${esc(e)}</p>`).join('')}</details>`:''}${shadow}${vt}${dg}</div>`;}
 
 // ---- 今日主推票 / 稳胆榜（空间版元素）----
-function topPicks(n){return DATA.matches.filter(m=>m.isJc&&(day==='all'?m.dayKey===(DATA.saleDays?.[0]||DATA.today):m.dayKey===day)&&m.state==='pre')
+function preSale(m){const n=Date.now();return m.state==='pre'&&(!m.buyEndTime||new Date(m.buyEndTime.replace(' ','T')+'+08:00')>n)&&(!m.kickoff||new Date(m.kickoff.replace(' ','T')+'+08:00')>n)}
+function topPicks(n){return DATA.matches.filter(m=>m.isJc&&(day==='all'?m.dayKey===(DATA.saleDays?.[0]||DATA.today):m.dayKey===day)&&preSale(m))
  .slice().sort((a,b)=>((b.isJc?1:0)-(a.isJc?1:0))||((b.confidence||0)-(a.confidence||0))||((b.probs?.[b.pick]||0)-(a.probs?.[a.pick]||0))||String(a.kickoff||'').localeCompare(String(b.kickoff||''))||String(a.id).localeCompare(String(b.id))).slice(0,n)}
 function renderHero(){const t=topPicks(5);if(!t.length){$('hero').innerHTML='';return}
  const main=DATA.matches.find(m=>m.id===DATA.heroId&&m.isJc)||t[0];
@@ -3290,7 +3327,7 @@ function renderHero(){const t=topPicks(5);if(!t.length){$('hero').innerHTML='';r
  <div class="rankLine"><span class="rankLab">赔率：</span><span class="rankVal">${m.odds?.[m.pick]??'--'}</span></div>
  <div class="rankLine"><span class="rankLab">胜率：</span><span class="rankVal">${pct(m.probs?.[m.pick])}</span></div>
  <div class="rankStars">${'★'.repeat(m.confidence||1)}${'☆'.repeat(5-(m.confidence||1))}</div></div></div>`).join('')}</div>${valueBoardHtml()}`;}
-function valueBoardHtml(){const vb=(DATA.valueBoard&&DATA.valueBoard.length)?DATA.valueBoard:DATA.matches.filter(m=>m.isJc&&m.state==='pre'&&m.modelBestEdge).sort((a,b)=>b.modelBestEdge.edge-a.modelBestEdge.edge).slice(0,3).map(m=>({home:m.home,away:m.away,label:m.modelBestEdge.label,odds:m.odds?.[m.modelBestEdge.key],edge:m.modelBestEdge.edge,confidence:m.confidence||1}));
+function valueBoardHtml(){const vb=(DATA.valueBoard&&DATA.valueBoard.length)?DATA.valueBoard:DATA.matches.filter(m=>m.isJc&&preSale(m)&&m.modelBestEdge).sort((a,b)=>b.modelBestEdge.edge-a.modelBestEdge.edge).slice(0,3).map(m=>({home:m.home,away:m.away,label:m.modelBestEdge.label,odds:m.odds?.[m.modelBestEdge.key],edge:m.modelBestEdge.edge,confidence:m.confidence||1}));
  const hasPos=vb.some(v=>v.edge>0);
  const rows=vb.map((v,i)=>`<div class="rankRow"><div class="rankLeft" style="font-size:${(tzh(v.home).length+tzh(v.away).length)<=10?15:(tzh(v.home).length+tzh(v.away).length)<=13?13.5:12.5}px">${i+1}. <span class="rankTeam">${esc(tzh(v.home))}</span> VS <span class="rankTeam">${esc(tzh(v.away))}</span></div><div class="rankRight"><div class="rankLine"><span class="rankLab">方向：</span><span class="rankVal">${esc(v.label)}</span></div><div class="rankLine"><span class="rankLab">赔率：</span><span class="rankVal">${v.odds??'--'}</span></div><div class="rankLine"><span class="rankLab">价值差：</span><span class="rankVal">${v.edge>=0?'+':''}${(v.edge*100).toFixed(1)}%</span></div><div class="rankStars">${'★'.repeat(v.confidence||1)}${'☆'.repeat(5-(v.confidence||1))}</div></div></div>`).join('');
  return `<div class="card"><b>价值榜</b><div class="note">按天机概率×赔率算价值差排序，只提示不改账本主推；${hasPos?'价值差为正才算候选。':'今日无正价值场次，观望为主，下表为最接近的场次。'}</div>${rows||'<div class="note">今日无正价值场次，观望为主。</div>'}</div>`;}
