@@ -43,7 +43,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 CACHE_FILE = os.path.join(DATA_DIR, "cache.json")
 COLLECT_STATS_FILE = os.path.join(DATA_DIR, "collect_stats.jsonl")
-PANEL_VERSION = "2026-12-23-oss10"
+PANEL_VERSION = "2026-12-23-oss11"
 DISPLAY_MODEL_VERSION = "additive-devig@" + PANEL_VERSION  # 展示基准标识（账本锁定记录用）
 SNAPSHOT_FILE = os.path.join(DATA_DIR, "snapshots.jsonl")
 SIGNAL_FILE = os.path.join(DATA_DIR, "signals.jsonl")  # 公开信号影子记录
@@ -1549,9 +1549,52 @@ def _fd_norm(name):
     t = re.sub(r"\s+", " ", t).strip()
     return _FD_ALIAS.get(t, t)
 
+# Football-Data 公平使用：自动下载全站合计滚动7天最多2次（2026-12-23整改）。
+# 预算持久化到 data/，重启/并发/失败重试都计数；xG 16联赛自动批量下载已关闭。
+_FD_BUDGET_FILE = os.path.join(DATA_DIR, "fd_download_budget.json")
+_FD_FIXTURES_CACHE = os.path.join(DATA_DIR, "fd_fixtures_cache.json")
+_FD_LOCK = threading.Lock()
+_FD_MAX_PER_7D = 2
+
+def _fd_reserve_download():
+    """预留一次下载额度（失败也计数）。返回 True 才允许发起请求。"""
+    with _FD_LOCK:
+        now = time.time()
+        try:
+            with open(_FD_BUDGET_FILE, encoding="utf-8") as f:
+                attempts = [float(t) for t in json.load(f).get("attempts", [])]
+        except Exception:
+            attempts = []
+        attempts = [t for t in attempts if now - t < 7 * 86400]
+        if len(attempts) >= _FD_MAX_PER_7D:
+            return False
+        attempts.append(now)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = _FD_BUDGET_FILE + ".new"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"attempts": attempts}, f)
+            os.replace(tmp, _FD_BUDGET_FILE)
+        except Exception:
+            return False  # 预算落盘失败就不下载，宁可缺数据不超限
+        return True
+
 def _fd_rows():
-    if time.time() - _FD_CACHE["ts"] < 6 * 3600 and _FD_CACHE["rows"]:
+    # 内存缓存3天内直接用；过期先读持久缓存，再看预算决定是否下载
+    if time.time() - _FD_CACHE["ts"] < 3 * 86400 and _FD_CACHE["rows"]:
         return _FD_CACHE["rows"]
+    if not _FD_CACHE["rows"]:
+        try:
+            with open(_FD_FIXTURES_CACHE, encoding="utf-8") as f:
+                saved = json.load(f)
+            if saved.get("rows"):
+                _FD_CACHE.update(ts=float(saved.get("ts") or 0), rows=saved["rows"])
+                if time.time() - _FD_CACHE["ts"] < 3 * 86400:
+                    return _FD_CACHE["rows"]
+        except Exception:
+            pass
+    if not _fd_reserve_download():
+        return _FD_CACHE["rows"]  # 预算用完：用旧缓存并在 extOdds 标 dataAsOf，不冒充实时
     rows = []
     try:
         import csv as _csv, io as _io
@@ -1563,6 +1606,14 @@ def _fd_rows():
         rows = []
     if rows:
         _FD_CACHE.update(ts=time.time(), rows=rows)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = _FD_FIXTURES_CACHE + ".new"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"ts": _FD_CACHE["ts"], "rows": rows}, f)
+            os.replace(tmp, _FD_FIXTURES_CACHE)
+        except Exception:
+            pass
     return _FD_CACHE["rows"]
 
 def _fd_odds(m):
@@ -1629,7 +1680,8 @@ def _fd_odds(m):
             "ahLine": _f("AHh"), "ahAvgHome": _f("AvgAHH"), "ahAvgAway": _f("AvgAHA"),
             "ou25AvgOver": _f("Avg>2.5"), "ou25AvgUnder": _f("Avg<2.5"),
             "referee": (r.get("Referee") or None),
-            "source": "football-data.co.uk fixtures.csv 外盘共识（影子）"}
+            "dataAsOf": (datetime.fromtimestamp(_FD_CACHE["ts"], BJ).isoformat() if _FD_CACHE.get("ts") else None),
+            "source": "football-data.co.uk fixtures.csv 外盘共识（影子，每周至多下载2次）"}
 
 # --- 滚动xG硬源（2026-12-20 新接）：football-data.co.uk 本赛季逐场CSV ---
 # 免费公开、无需注册：16个联赛逐场 HxG/AxG 真预期进球、射门/射正、裁判与牌。
@@ -1645,54 +1697,9 @@ def _xg_season_code():
     return "%02d%02d" % (y % 100, (y + 1) % 100)
 
 def _xg_tables():
-    if time.time() - _XG_CACHE["ts"] < 12 * 3600 and _XG_CACHE["teams"]:
-        return _XG_CACHE["teams"], _XG_CACHE["referees"]
-    import csv as _csv, io as _io
-    season = _xg_season_code()
-    def one(div):
-        try:
-            text = fetch_bytes(
-                "https://www.football-data.co.uk/mmz4281/%s/%s.csv" % (season, div),
-                timeout=15).decode("utf-8-sig", "ignore")
-            return list(_csv.DictReader(_io.StringIO(text)))
-        except Exception:
-            return []
-    rows = []
-    try:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for part in ex.map(one, _XG_DIVS):
-                rows.extend(part)
-    except Exception:
-        rows = []
-    def _num(r, key):
-        try:
-            return float(r[key])
-        except Exception:
-            return None
-    teams, referees = {}, {}
-    for r in rows:
-        if not r.get("HomeTeam") or not r.get("AwayTeam"):
-            continue  # xG 缺失也保留行：射门/射正/裁判牌照记，xgf/xga 为可选字段
-        for side, opp in (("Home", "Away"), ("Away", "Home")):
-            name = r[side + "Team"]
-            teams.setdefault(_fd_norm(name), []).append({
-                "date": r.get("Date"), "div": r.get("Div"), "name": name,
-                "xgf": _num(r, "HxG" if side == "Home" else "AxG"),
-                "xga": _num(r, "AxG" if side == "Home" else "HxG"),
-                "gf": _num(r, "FTHG" if side == "Home" else "FTAG"),
-                "ga": _num(r, "FTAG" if side == "Home" else "FTHG"),
-                "shots": _num(r, "HS" if side == "Home" else "AS"),
-                "sot": _num(r, "HST" if side == "Home" else "AST")})
-        ref = (r.get("Referee") or "").strip()
-        if ref:
-            referees.setdefault(ref.lower(), []).append({
-                "yellow": (_num(r, "HY") or 0) + (_num(r, "AY") or 0),
-                "red": (_num(r, "HR") or 0) + (_num(r, "AR") or 0),
-                "fouls": (_num(r, "HF") or 0) + (_num(r, "AF") or 0)})
-    if teams:
-        _XG_CACHE.update(ts=time.time(), teams=teams, referees=referees)
-    return _XG_CACHE["teams"], _XG_CACHE["referees"]
+    # 2026-12-23 整改：16联赛CSV自动批量下载暂停（Football-Data 每周两次上限）。
+    # 恢复须改人工导入或获准数据源；在此之前 xgForm 如实记 None，不编造。
+    return {}, {}
 
 def _xg_team(teams, en_name, zh_name):
     key = _fd_norm(en_name or _FD_ZH.get(zh_name or ""))
@@ -3357,7 +3364,7 @@ details.play summary{cursor:pointer;font-size:13px;color:#0b5d3b;font-weight:700
 <p><b>平局与不确定性</b>：每张卡显示平局概率及排名、第一与第二概率的差距和不确定性（差距小于5个百分点为高、5到12为中、大于12为低）。排名第一不等于概率过半：三项接近时主推只是相对最可能，不确定性高就更适合观望或防一手。推荐页可按平局概率排序，并可切换含参考场次（参考盘不可出票）。</p>
 <p><b>让球价值</b>：同理算让球盘，方向是让球后的主胜/平/客胜，串关选让球时参考。</p>
 <p><b>基准与影子模型</b>：卡片展示的概率与价值差均为纯加法去水基准。旧v3模型因训练/推理口径不一致已退出展示、冻结存档后台对照；v4b继续影子运行验证，尚未证明增量、不转正、不展示。因果信号只在后台记录，不改展示概率与账本主推。</p>
-<p><b>数据</b>：面板精简展示，后台全量收集：体彩SP每10分钟快照、参考盘、外盘共识、交易所中间价与尖锐盘、排名近况、滚动预期进球（xG）、首发伤停、新闻、天气距离、直播沙盘轨迹。抓不到如实暂无，不编造，不用内幕传闻。</p>
+<p><b>数据</b>：面板精简展示，后台全量收集：体彩SP每10分钟快照、参考盘、外盘共识、交易所中间价与尖锐盘、排名近况、滚动预期进球（xG，自动采集已暂停）、首发伤停、新闻、天气距离、直播沙盘轨迹。抓不到如实暂无，不编造，不用内幕传闻。</p>
 <p><b>直播/赔率</b>：直播只播体彩场次沙盘；赔率页是竞彩与参考盘概率对比，快照攒够后显示真实走势。</p>
 <p><b>建议</b>：建议页提交不公开，整理后商议再改，不擅自改面板。</p>
 <p><b>风险</b>：竞彩返还率约88%，长期期望为负，串关越多抽水越狠。本面板只作数据分析，不构成投注建议，未满18岁不得购彩。</p>
