@@ -43,7 +43,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 CACHE_FILE = os.path.join(DATA_DIR, "cache.json")
 COLLECT_STATS_FILE = os.path.join(DATA_DIR, "collect_stats.jsonl")
-PANEL_VERSION = "2026-12-23-oss9"
+PANEL_VERSION = "2026-12-23-oss10"
 DISPLAY_MODEL_VERSION = "additive-devig@" + PANEL_VERSION  # 展示基准标识（账本锁定记录用）
 SNAPSHOT_FILE = os.path.join(DATA_DIR, "snapshots.jsonl")
 SIGNAL_FILE = os.path.join(DATA_DIR, "signals.jsonl")  # 公开信号影子记录
@@ -2147,7 +2147,7 @@ def enrich(m, espn=None):
                           for k, p in cand[:5]]
 
     shadow_probs(m)
-    # 平局专项（2026-12-23小春批准）：差距与不确定性只展示，
+    # 平局专项（2026-12-23批准）：差距与不确定性只展示，
     # 不改主推/星级/评级；排名第一不等于概率过半，差距小即高不确定。
     m["modelVersion"] = DISPLAY_MODEL_VERSION
     if len(probs) == 3:
@@ -3190,95 +3190,109 @@ class Handler(BaseHTTPRequestHandler):
 
 INDEX_HTML = r"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
-<meta name="panel-version" content="2026-12-18-oss1">
 <title>竞彩足球推荐面板</title>
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
 <style>
-*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#eef6f0;color:#17352a}
-header{background:linear-gradient(135deg,#0b5d3b,#0d7a4a);color:#fff;padding:16px clamp(6px,2vw,16px) 0}
-header h1{margin:0;font-size:20px}header .sub{opacity:.85;font-size:12px;margin:4px 0 12px}
-.tabs{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;width:100%;max-width:920px;margin:14px auto 0}
-.tabs button{min-width:0;overflow:hidden;border:0;background:rgba(255,255,255,.14);color:#fff;padding:13px 1px;border-radius:12px 12px 0 0;font-size:clamp(12px,3.5vw,18px);font-weight:600;white-space:nowrap;cursor:pointer}
-.tabs button.on{background:#eef6f0;color:#0b5d3b;font-weight:700}
-main{max-width:920px;margin:0 auto;padding:14px 14px 96px}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#eef3ee;color:#17312d;font-variant-numeric:tabular-nums}
+header{background:#073e35;color:#fff;padding:14px 14px 0}
+.hwrap{max-width:980px;margin:auto}
+.brand{font-size:20px;font-weight:800;letter-spacing:1px}
+.brand small{font-size:12px;font-weight:400;color:#bfe3d2;margin-left:8px}
+.meta{font-size:12px;color:#bfe3d2;margin:4px 0 10px}
+.tabs{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px}
+.tabs button{min-width:0;border:0;background:rgba(255,255,255,.13);color:#fff;padding:11px 1px;border-radius:11px 11px 0 0;font-size:clamp(13px,3.6vw,17px);font-weight:600;white-space:nowrap;cursor:pointer}
+.tabs button.on{background:#eef3ee;color:#073e35;font-weight:800}
+main{max-width:980px;margin:auto;padding:12px 12px 70px}
 .panel{display:none}.panel.on{display:block}
-.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
-.daybar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:6px;margin-bottom:8px}.daybar::-webkit-scrollbar{display:none}.daybar button{flex:0 0 auto;padding:6px 11px;font-size:13px;white-space:nowrap}
-.toolbar button,.btn{border:1px solid #c9d4dc;background:#fff;border-radius:8px;padding:7px 13px;cursor:pointer;font-size:14px}
-.toolbar button.on{background:#0d3b2e;color:#fff;border-color:#0d3b2e}
-.card{background:#ffffff;box-shadow:0 2px 10px rgba(11,93,59,.06);border:1px solid #d8eadd;border-radius:16px;padding:13px 15px;margin-bottom:11px}
-.meta{font-size:12px;color:#6b7a86;display:flex;gap:10px;flex-wrap:wrap}
-.teams{font-size:17px;font-weight:700;margin:5px 0}
+.toolbar{display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.seg{display:flex;background:#dde8dd;border-radius:10px;padding:3px}
+.seg button{border:0;background:none;padding:7px 14px;border-radius:8px;font-size:14px;cursor:pointer;color:#33524a}
+.seg button.on{background:#fff;font-weight:800;color:#073e35;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+select,input[type=search]{padding:8px;border:1px solid #c4d4c4;border-radius:9px;background:#fff;font-size:14px;max-width:100%}
+.note{font-size:12.5px;color:#5b7066;line-height:1.7}
+.card{background:#fff;border:1px solid #d9e4d9;border-radius:14px;padding:11px 13px;margin-bottom:9px;cursor:pointer}
+.mmeta{font-size:12px;color:#6b7f74;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.badge{background:#fdf3d7;color:#8a5a00;border-radius:6px;padding:1px 7px;font-weight:700}
+.src{background:#e8eef7;color:#4669ab;border-radius:6px;padding:1px 7px}
+.teams{font-size:16.5px;font-weight:750;margin:4px 0 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.teams .vs{color:#8aa096;font-weight:400;font-size:13px}
+.pcts{display:grid;grid-template-columns:1fr 1fr 1fr;font-size:13.5px;margin-bottom:4px}
+.pcts b{font-size:15px}
+.p-home{color:#00775d}.p-draw{color:#bd6a09;text-align:center}.p-away{color:#4669ab;text-align:right}
+.bar{display:flex;height:8px;border-radius:5px;overflow:hidden;background:#e3eae3}
+.bar i{display:block;height:100%}
+.b-home{background:#00966f}.b-draw{background:#e39737}.b-away{background:#5b7fb8}
+.sub{font-size:12.5px;color:#4c6258;margin-top:7px;display:flex;gap:10px;flex-wrap:wrap}
+.stars{color:#b9a13c;font-size:12px;letter-spacing:1px}
+.detail{display:none;border-top:1px dashed #d9e4d9;margin-top:9px;padding-top:9px;font-size:13px;color:#3d554b;line-height:1.75;cursor:default}
+.card.open .detail{display:block}
+.empty{background:#fff;border:1px dashed #b9cdb9;border-radius:14px;padding:26px 16px;text-align:center;color:#4c6258}
+.btn{border:0;background:#0b6b4f;color:#fff;border-radius:9px;padding:9px 18px;font-size:14px;cursor:pointer;margin-top:10px}
+.statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:9px;margin-bottom:11px}
+.stat{background:#fff;border:1px solid #d9e4d9;border-radius:12px;padding:12px}
+.stat b{font-size:21px;display:block}.stat span{font-size:12px;color:#6b7f74}
+h3{font-size:15.5px;margin:16px 0 8px;color:#073e35}
+table{width:100%;border-collapse:collapse;background:#fff;font-size:13px;border-radius:10px;overflow:hidden}
+th,td{border-bottom:1px solid #e4ece4;padding:7px 8px;text-align:center}
+th{background:#e7f0e7;color:#33524a}
+td.l,th.l{text-align:left}
+.hl{background:#fdf3d7;font-weight:700}
+textarea{width:100%;min-height:90px;border:1px solid #c4d4c4;border-radius:10px;padding:10px;font-size:14px}
+input[type=password],input[type=text]{padding:9px;border:1px solid #c4d4c4;border-radius:9px;font-size:14px}
+@media(max-width:480px){main{padding:10px 9px 60px}.teams{font-size:15.5px}.card{padding:10px 11px}}
+
+.daybar{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin-bottom:8px}.daybar::-webkit-scrollbar{display:none}
+.daybar button{flex:0 0 auto;border:1px solid #c4d4c4;background:#fff;border-radius:8px;padding:6px 11px;font-size:13px;white-space:nowrap;cursor:pointer}
+.daybar button.on{background:#0d3b2e;color:#fff;border-color:#0d3b2e}
 .countdown{color:#c0392b;font-weight:700}
 .odds{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:9px 0}
 .odd{border:1px solid #d7e0e7;border-radius:9px;padding:8px;text-align:center;cursor:pointer;background:#fbfcfd}
-.odd b{display:block;font-size:14px;font-weight:600}.odd span{font-size:12px;color:#6b7a86}
-.odd.sel{background:#0d3b2e;color:#fff;border-color:#0d3b2e}.odd.sel span{color:#cfe6dc}
-.info{font-size:13px;color:#44545f;line-height:1.65}
-.valueTip{font-size:12.5px;font-weight:700;border-radius:7px;padding:5px 8px;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.valueTip.candidate{color:#0b5d3b;background:#e3f4e9}.valueTip.none,.valueTip.weak{color:#8a97a3;background:#eef2f0}.valueTip.hot{color:#b03a2e;background:#fdecea}.valueTip.drawGuard{color:#8a5a00;background:#fdf3d7}
+.odd b{display:block;font-size:14px}.odd span{font-size:12px;color:#6b7a86}
+.odd.sel,.cell.sel{background:#0d3b2e;color:#fff;border-color:#0d3b2e}.odd.sel span,.cell.sel span{color:#cfe6dc}
+.valueTip{font-size:12.5px;font-weight:700;border-radius:7px;padding:5px 8px;margin-top:6px}
+.valueTip.candidate{color:#0b5d3b;background:#e3f4e9}.valueTip.none,.valueTip.weak{color:#8a97a3;background:#eef2f0}
+.valueTip.hot{color:#b03a2e;background:#fdecea}.valueTip.drawGuard{color:#8a5a00;background:#fdf3d7}
 .shadow{font-size:12px;color:#7a6a2f;background:#fdf8e3;border-radius:7px;padding:5px 8px;margin-top:7px}
-.rating{font-weight:700}.r-推荐{color:#0d7a4a}.r-谨慎{color:#b8860b}.r-观望{color:#8a97a3}
-table{width:100%;border-collapse:collapse;background:#fff;font-size:13px}
-th,td{border-bottom:1px solid #e6ecef;padding:8px 6px;text-align:left}
-#recordTable{font-size:12px}
-#recordTable th,#recordTable td{white-space:nowrap;padding:7px 4px}
-@media(max-width:480px){#recordTable{font-size:10px;letter-spacing:-.2px}#recordTable th,#recordTable td{padding:6px 2px}}
-.statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}
-.stat{background:#fff;border:1px solid #e1e8ed;border-radius:11px;padding:13px}
-.stat b{font-size:22px;display:block}.stat span{font-size:12px;color:#6b7a86}
-.slipTabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
-.slipTabs button{border:1px solid #c9d4dc;background:#fff;border-radius:16px;padding:6px 13px;cursor:pointer}
-.slipTabs button.on{background:#0d3b2e;color:#fff}
-.calc{background:#fff;border:1px solid #d8eadd;border-radius:16px;padding:14px;line-height:1.9;font-size:14px}
-.calc input,.calc select{padding:6px;border:1px solid #c9d4dc;border-radius:7px;width:90px}
-.note{font-size:12px;color:#6b7a86;line-height:1.7}
-.rankRow{display:grid;grid-template-columns:minmax(0,1fr) 118px;gap:8px;align-items:start;padding:8px 0;border-bottom:1px solid #e3efe7}
-.rankRow:last-child{border-bottom:none}
-.rankLeft{min-width:0;line-height:1.55;font-size:15px;white-space:nowrap;overflow:hidden}
-.rankTeam{white-space:nowrap}
-.rankRight{width:118px;line-height:1.55;white-space:nowrap;font-size:15px;color:inherit;font-weight:400}
-.rankLine{display:grid;grid-template-columns:3em 54px;justify-content:end;text-align:left}
-.rankLab,.rankVal{font-size:inherit;color:inherit;font-weight:400}
-.rankStars{display:block;width:100%;text-align:right;white-space:nowrap;font-size:16px;letter-spacing:2px;line-height:1.4;margin-top:2px}
-@media(max-width:480px){.rankRow{grid-template-columns:minmax(0,1fr) 112px;gap:6px}.rankRight{width:112px;font-size:14px}.rankLine{grid-template-columns:3em 50px}.rankStars{font-size:15px;letter-spacing:1px}}
-.spark{display:flex;align-items:center;gap:12px}
-.play{margin-top:9px;border-top:1px dashed #d8eadd;padding-top:8px}
+.play{margin-top:9px;border-top:1px dashed #d9e4d9;padding-top:8px}
 .play h4{margin:0 0 6px;font-size:13px;color:#0b5d3b}
 .grid{display:grid;gap:6px}.g3{grid-template-columns:repeat(3,1fr)}.g4{grid-template-columns:repeat(4,1fr)}.g8{grid-template-columns:repeat(4,1fr)}
 .cell{border:1px solid #e1e8ed;border-radius:8px;padding:6px 2px;text-align:center;background:#fbfcfd;font-size:13px;cursor:pointer}
-.cell.sel{background:#0d3b2e;color:#fff;border-color:#0d3b2e}.cell.sel span{color:#cfe6dc}
-.chip{display:inline-block;border:1px solid #0b5d3b;color:#0b5d3b;border-radius:14px;padding:3px 10px;margin:2px;cursor:pointer;font-size:13px;background:#eef7f1}
-#toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);background:rgba(13,59,46,.94);color:#fff;padding:9px 16px;border-radius:18px;font-size:13px;display:none;z-index:8;max-width:88vw;text-align:center}
-.cell b{display:block;font-size:13px;font-weight:600}.cell span{font-size:11px;color:#6b7a86}
-.card.ref{border-style:dashed;background:#f7f9f8}
-.badge{background:#eef2f0;color:#6b7a86;border-radius:6px;padding:1px 6px}
-.badge.jc{background:#0b5d3b;color:#fff}
+.cell b{display:block;font-size:13px}.cell span{font-size:11px;color:#6b7a86}
 details.play summary{cursor:pointer;font-size:13px;color:#0b5d3b;font-weight:700}
+.chip{display:inline-block;border:1px solid #0b5d3b;color:#0b5d3b;border-radius:14px;padding:3px 10px;margin:2px;cursor:pointer;font-size:13px;background:#eef7f1}
+.slipTabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.slipTabs button{border:1px solid #c4d4c4;background:#fff;border-radius:16px;padding:6px 13px;cursor:pointer}
+.slipTabs button.on{background:#0d3b2e;color:#fff}
+.calc{background:#fff;border:1px solid #d9e4d9;border-radius:14px;padding:14px;line-height:1.9;font-size:14px}
+.calc input,.calc select{padding:6px;border:1px solid #c4d4c4;border-radius:7px;width:90px}
+.toolbar .tbtn{border:1px solid #c4d4c4;background:#fff;border-radius:8px;padding:7px 13px;cursor:pointer;font-size:14px}
+#toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);background:rgba(13,59,46,.94);color:#fff;padding:9px 16px;border-radius:18px;font-size:13px;display:none;z-index:8;max-width:88vw;text-align:center}
+#bottomSlip{position:fixed;left:0;right:0;bottom:0;background:rgba(255,255,255,.96);border-top:1px solid #d9e4d9;box-shadow:0 -3px 14px rgba(11,93,59,.10);z-index:5}
+.bsInner{max-width:980px;margin:0 auto;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px}
+.bsInner .btn{margin-top:0}
 .scoreTop{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:7px}
 .scoreTopLab{font-size:12px;color:#6b7a86;font-weight:700}
-.scoreCap{display:inline-flex;align-items:baseline;gap:6px;border:1px solid #d8eadd;background:#eef7f1;border-radius:14px;padding:3px 10px}
-.scoreCap b{font-size:13px;font-weight:600;color:#0d3b2e}
-.scoreCap span{font-size:11px;color:#6b7a86}
+.scoreCap{display:inline-flex;align-items:baseline;gap:6px;border:1px solid #d9e4d9;background:#eef7f1;border-radius:14px;padding:3px 10px}
+.scoreCap b{font-size:13px;color:#0d3b2e}.scoreCap span{font-size:11px;color:#6b7a86}
 .formBox{font-size:11px;color:#5b6b76;margin:2px 0 8px;line-height:1.7}
 .formTitle{font-weight:700;color:#0b5d3b;font-size:11px}
 .formRow{display:grid;grid-template-columns:minmax(48px,1fr) auto auto auto;gap:2px clamp(4px,2vw,10px);align-items:center;white-space:nowrap;font-size:clamp(11px,3.2vw,13px)}
 .formTeam{font-weight:600;color:#0d3b2e;overflow:hidden;text-overflow:ellipsis}
-.formSeg{white-space:nowrap}
-
 .fw{color:#0b5d3b;font-weight:700}.fd{color:#8a97a3;font-weight:700}.fl{color:#c0392b;font-weight:700}
 .refNote{font-size:12px;color:#8a97a3;margin-top:6px}
 .dayHead{font-size:15px;font-weight:700;color:#0b5d3b;margin:14px 2px 8px}
-footer{max-width:920px;margin:0 auto;padding:6px 14px 30px;font-size:12px;color:#8a97a3;line-height:1.7}
-#bottomSlip{position:fixed;left:0;right:0;bottom:0;background:rgba(255,255,255,.96);border-top:1px solid #d8eadd;box-shadow:0 -3px 14px rgba(11,93,59,.10);z-index:5}
-.bsInner{max-width:920px;margin:0 auto;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px}
-.bsInner .btn{background:#0b5d3b;color:#fff;border-color:#0b5d3b;font-weight:700}
-#lock{position:fixed;inset:0;background:rgba(13,59,46,.96);color:#fff;display:none;align-items:center;justify-content:center;z-index:9}
-#lock .box{text-align:center}#lock input{padding:10px;border-radius:8px;border:0;font-size:16px;text-align:center}
-@media(max-width:560px){.teams{font-size:15px}header{padding:16px 8px 0}.tabs{gap:3px}.tabs button{padding:13px 1px;font-size:15px}table{font-size:12px}}
+.rankRow{display:grid;grid-template-columns:minmax(0,1fr) 118px;gap:8px;align-items:start;padding:8px 0;border-bottom:1px solid #e3efe7}
+.rankRow:last-child{border-bottom:none}
+.rankLeft{min-width:0;line-height:1.55;font-size:15px;white-space:nowrap;overflow:hidden}
+.rankRight{width:118px;line-height:1.55;white-space:nowrap;font-size:15px}
+.rankLine{display:grid;grid-template-columns:3em 54px;justify-content:end;text-align:left}
+.rankStars{display:block;width:100%;text-align:right;white-space:nowrap;font-size:16px;letter-spacing:2px;line-height:1.4;margin-top:2px}
+@media(max-width:480px){.rankRow{grid-template-columns:minmax(0,1fr) 112px;gap:6px}.rankRight{width:112px;font-size:14px}.rankLine{grid-template-columns:3em 50px}.rankStars{font-size:15px;letter-spacing:1px}}
 .liveBadge{display:inline-block;background:#c0392b;color:#fff;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:700}
 .liveBadge.fin{background:#8a97a3}.liveBadge.pre{background:#0b5d3b}
 .liveScore{font-size:30px;font-weight:800;text-align:center;margin:6px 0;color:#0d3b2e}
-.shotSvg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.pitch{position:relative;height:120px;border-radius:12px;margin:10px 0;overflow:hidden;background:linear-gradient(90deg,#2e9e63 var(--hp,50%),#57b87e var(--hp,50%))}
+.shotSvg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.pitch{position:relative;height:120px;border-radius:12px;margin:10px 0;overflow:hidden;background:linear-gradient(90deg,#2e9e63 var(--hp,50%),#57b87e var(--hp,50%))}
 .pitch:before{content:"";position:absolute;left:50%;top:0;bottom:0;width:2px;background:rgba(255,255,255,.75)}
 .pitch:after{content:"";position:absolute;left:50%;top:50%;width:64px;height:64px;border:2px solid rgba(255,255,255,.75);border-radius:50%;transform:translate(-50%,-50%)}
 .pitch .boxL,.pitch .boxR{position:absolute;top:26px;width:52px;height:68px;border:2px solid rgba(255,255,255,.75)}
@@ -3289,82 +3303,82 @@ footer{max-width:920px;margin:0 auto;padding:6px 14px 30px;font-size:12px;color:
 .statBar .bar i{display:block;height:100%;background:#0d7a4a}
 .statBar .bar.r{justify-content:flex-end}.statBar .bar.r i{background:#b8860b}
 .statBar .lab{text-align:center;color:#6b7a86}.statBar .v{text-align:center;font-weight:700}
-.tline{position:relative;height:26px;margin:8px 4px 2px;border-top:2px solid #d8eadd}
+.tline{position:relative;height:26px;margin:8px 4px 2px;border-top:2px solid #d9e4d9}
 .tline .mk{position:absolute;top:-7px;transform:translateX(-50%);font-size:11px;white-space:nowrap}
 .evList{font-size:13px;line-height:1.9;color:#44545f}
-.watch{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
-.watch a{border:1px solid #0b5d3b;color:#0b5d3b;border-radius:16px;padding:5px 13px;text-decoration:none;font-size:13px;background:#eef7f1;font-weight:600}
-.watch a.paid{border-color:#b07d2b;color:#8a5f14;background:#fdf6e7}
-.watch .wlab{font-size:12px;font-weight:700;color:#0b5d3b}
-.watch .wlab.paid{color:#8a5f14}
-.chan{font-size:13px;line-height:2}
-.chan a{color:#0b5d3b;font-weight:600;text-decoration:none}
-.freeTag{background:#0b5d3b;color:#fff;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:700}
-.paidTag{background:#b07d2b;color:#fff;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:700}
+.spark{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.info{font-size:13px;color:#44545f;line-height:1.65}
 </style></head><body>
-<header style="text-align:center"><h1 style="text-align:center">竞彩足球推荐面板 <small style="font-size:12px;opacity:.8"></small></h1>
-<nav class="tabs" id="tabs">
-<button data-t="today" class="on">推荐</button><button data-t="live">直播</button><button data-t="slip">串单</button>
-<button data-t="record">战绩</button><button data-t="move">赔率</button><button data-t="feedback">建议</button><button data-t="about">说明</button>
-</nav></header>
+<header><div class="hwrap">
+<div class="brand">竞彩足球推荐面板</div>
+<div class="meta" id="meta">加载中…</div>
+<nav class="tabs" id="tabs"></nav>
+</div></header>
 <main>
-<section class="panel on" id="p-today">
-<div class="note" id="fetchedAt" style="text-align:right"></div><div class="toolbar daybar" id="dayFilter"></div>
-<div id="hero"></div><div class="toolbar" id="sortFilter"></div><div class="toolbar" id="leagueFilter"></div><div id="matchList"></div></section>
-
-<section class="panel" id="p-live">
-<div id="liveList"></div></section>
-
-<section class="panel" id="p-slip">
+<section class="panel on" id="tab-rec">
+ <div class="toolbar">
+  <div class="seg"><button id="srcJc" class="on">竞彩</button><button id="srcRef">参考盘</button></div>
+  <select id="sortSel"><option value="time">按开赛时间</option><option value="draw">按平局概率</option><option value="gap">按概率差距</option></select>
+  <select id="leagueSel"><option value="">全部联赛</option></select>
+  <input type="search" id="q" placeholder="搜球队">
+ </div>
+ <div class="daybar" id="dayFilter"></div><div id="hero"></div><div class="note" id="recNote"></div>
+ <div id="list"></div>
+</section>
+<section class="panel" id="tab-live"><div id="liveBox"><div class="empty">直播数据加载中…</div></div></section>
+<section class="panel" id="tab-slip">
 <div class="slipTabs" id="slipTabs"></div>
-<div class="toolbar"><button id="newSlip">＋ 新建串单</button><button id="delSlip">删除当前串单</button><button id="clearSlip">清空选择</button></div>
+<div class="toolbar"><button class="tbtn" id="newSlip">＋ 新建串单</button><button class="tbtn" id="delSlip">删除当前串单</button><button class="tbtn" id="clearSlip">清空选择</button></div>
 <div id="slipList"></div>
 <div class="calc" id="slipCalc"></div>
-<p class="note">玩法说明：同一场比赛一张票只能选一种玩法（胜平负、让球、比分、总进球、半全场五选一），同玩法内可复选；不同场次可混合过关，也可跨销售日串同一张票。串关上限：胜平负/让球/总进球/半全场最多8串1，比分最多4串1，混合过关按所含玩法最低上限。比分/总进球/半全场理论命中率按赔率去水估算。容错串关如 3串4＝3注2串1＋1注3串1，4串11＝6注2串1＋4注3串1＋1注4串1，错一场也能中一部分。</p>
+<p class="note">玩法说明：同一场比赛一张票只能选一种玩法（胜平负、让球、比分、总进球、半全场五选一），同玩法内可复选；不同场次可混合过关，也可跨销售日串同一张票。串关上限：胜平负/让球/总进球/半全场最多8串1，比分最多4串1，混合过关按所含玩法最低上限。比分/总进球/半全场理论命中率按赔率去水估算。容错串关如 3串4＝3注2串1＋1注3串1，4串11＝6注2串1＋4注3串1＋1注4串1，错一场也能中一部分。在「推荐」页点任意玩法赔率加入串单。</p>
 </section>
-
-<section class="panel" id="p-record">
-<div id="recordContent">
-<p class="note" id="recordUpdated">战绩加载中…</p>
-<div class="statgrid" id="recordStats"></div><div id="drawStats"></div>
-<div class="card" style="padding:0;overflow:auto"><table id="recordTable"></table></div>
-</div>
+<section class="panel" id="tab-record"><div id="recordBox"></div></section>
+<section class="panel" id="tab-odds">
+ <div class="toolbar">
+  <div class="seg"><button id="oddsJc" class="on">竞彩</button><button id="oddsRef">参考</button><button id="oddsAll">全部</button></div>
+  <span class="note" id="oddsCount"></span>
+ </div>
+ <div class="note">赔率与价值差一览（真实走势曲线待快照积累后上线）。参考场次不可出票。</div>
+ <div id="oddsBox"></div><h3>赔率变化（积累中）</h3><div class="note">下图为竞彩去水概率对参考盘概率的两点对比，不是历史曲线；快照攒够后显示真实走势。</div><div id="moveList"></div>
 </section>
-
-<section class="panel" id="p-move">
-<div class="card"><b>赔率变化（积累中）</b><div class="note">面板已每10分钟采集竞彩赔率快照。下图为当前竞彩赔率去水概率 对 参考盘概率的两点对比，<b>不是历史曲线</b>；快照序列攒够后此处显示真实赔率走势小图。</div></div>
-<div id="moveList"></div></section>
-
-<section class="panel" id="p-feedback">
-<div class="card"><b>优化建议</b>
-<p><textarea id="fbText" rows="7" maxlength="2000" placeholder="写下你的优化建议：哪里不好用、希望加什么、哪场推荐不合理…" style="width:100%;padding:10px;border:1px solid #cbd5d1;border-radius:10px;font-size:15px"></textarea></p>
-<p><input id="fbContact" maxlength="100" placeholder="昵称/联系方式（可选）" style="width:100%;padding:10px;border:1px solid #cbd5d1;border-radius:10px;font-size:15px"></p>
-<p><button class="btn" id="fbBtn" style="background:#0b5d3b;color:#fff;border-color:#0b5d3b;padding:10px 22px">提交建议</button></p>
-<p class="note" id="fbMsg"></p></div></section>
-
-<section class="panel" id="p-about">
-<div class="card info">
+<section class="panel" id="tab-fb">
+ <h3>优化建议</h3><div class="note">私密提交，只有维护者能看到。</div>
+ <p><textarea id="fbText" placeholder="写下你的建议"></textarea></p>
+ <p><input type="text" id="fbContact" maxlength="100" placeholder="昵称/联系方式（可选）" style="width:100%"></p>
+ 
+ <button class="btn" id="fbBtn">提交建议</button><div class="note" id="fbMsg"></div>
+</section>
+<section class="panel" id="tab-about"><h3>数据说明</h3>
+<div class="note">
 <p><b>怎么看</b>：推荐页只显示体彩在售场次。主推是最可能方向，星越多越稳；价值差看赔率划不划算，两者不是一回事。</p>
 <p><b>价值差</b>：价值差＝基准概率（赔率加法去水）×赔率－1。大于0是价值候选，－2%～0接近合理，－8%以下观望。例：概率56%、赔率1.70，价值差约－4.8%，长期每投100约亏4.8。热门低赔容易中但价值为负，不适合串关。</p>
-<p><b>让球价值</b>：同理算让球盘，方向是让球后的主胜/平/客胜，串关选让球时参考。</p>
-<p><b>基准与影子模型</b>：卡片展示的概率与价值差均为纯加法去水基准。旧v3模型因训练/推理口径不一致已退出展示、冻结存档后台对照；v4b继续影子运行验证，尚未证明增量、不转正、不展示。因果信号只在后台记录，不改展示概率与账本主推。</p>
 <p><b>防平</b>：平局概率28%以上的场次才在主推旁标「防平提醒」（参考场次标「防平提醒（参考盘）」）；第二名只展示排名（如「第二名 平局」），低于28%不提醒。防平是买保险、不是有价值：串关避开或双选防一手，单买平长期期望仍为负。平局概率排第一时主推会如实显示平局，不设比例。</p>
 <p><b>平局与不确定性</b>：每张卡显示平局概率及排名、第一与第二概率的差距和不确定性（差距小于5个百分点为高、5到12为中、大于12为低）。排名第一不等于概率过半：三项接近时主推只是相对最可能，不确定性高就更适合观望或防一手。推荐页可按平局概率排序，并可切换含参考场次（参考盘不可出票）。</p>
-<p><b>数据</b>：面板精简展示，后台全量收集：体彩SP每10分钟快照、参考盘、排名近况、首发伤停、新闻、天气距离、直播沙盘轨迹。抓不到如实暂无，不编造，不用内幕传闻。</p>
+<p><b>让球价值</b>：同理算让球盘，方向是让球后的主胜/平/客胜，串关选让球时参考。</p>
+<p><b>基准与影子模型</b>：卡片展示的概率与价值差均为纯加法去水基准。旧v3模型因训练/推理口径不一致已退出展示、冻结存档后台对照；v4b继续影子运行验证，尚未证明增量、不转正、不展示。因果信号只在后台记录，不改展示概率与账本主推。</p>
+<p><b>数据</b>：面板精简展示，后台全量收集：体彩SP每10分钟快照、参考盘、外盘共识、交易所中间价与尖锐盘、排名近况、滚动预期进球（xG）、首发伤停、新闻、天气距离、直播沙盘轨迹。抓不到如实暂无，不编造，不用内幕传闻。</p>
 <p><b>直播/赔率</b>：直播只播体彩场次沙盘；赔率页是竞彩与参考盘概率对比，快照攒够后显示真实走势。</p>
 <p><b>建议</b>：建议页提交不公开，整理后商议再改，不擅自改面板。</p>
 <p><b>风险</b>：竞彩返还率约88%，长期期望为负，串关越多抽水越狠。本面板只作数据分析，不构成投注建议，未满18岁不得购彩。</p>
 </div></section>
 </main>
-<div id="fbModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99;align-items:center;justify-content:center;padding:20px"><div style="background:#fff;border-radius:16px;padding:24px;max-width:360px;width:100%;text-align:center"><h3 style="margin:0 0 10px">提交成功</h3><p class="note">已收到，谢谢。</p><button class="btn" id="fbClose" style="background:#0b5d3b;color:#fff;border-color:#0b5d3b;padding:10px 28px">关闭</button></div></div>
+<div id="fbModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99;align-items:center;justify-content:center;padding:20px"><div style="background:#fff;border-radius:16px;padding:24px;max-width:360px;width:100%;text-align:center"><h3 style="margin:0 0 10px">提交成功</h3><p class="note">已收到，谢谢。</p><button class="btn" id="fbClose">关闭</button></div></div>
 <div id="bottomSlip"></div><div id="toast"></div>
 <script>
-let DATA={today:'',tomorrow:'',matches:[]};
-let day='all', onlyJc=true, league='全部', sortMode='default';
-let slips=[{name:'串单1',sel:{}}], curSlip=0;
-const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const pct=v=>v==null?'--':(v*100).toFixed(1)+'%';
-const LBL={home:'主胜',draw:'平局',away:'客胜'};
+var TABS=[["rec","推荐"],["live","直播"],["slip","串单"],["record","战绩"],["odds","赔率"],["fb","建议"],["about","说明"]];
+var DATA={matches:[],ledger:[]},SRC="jc",ODDS_SRC="jc",day="all";
+let slips=[{name:"串单1",sel:{}}],curSlip=0;
+const LBL={home:"主胜",draw:"平局",away:"客胜"};
+var openCards=new Set();
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+function pct(p){return p==null?"—":(p*100).toFixed(1)+"%"}
+function $(id){return document.getElementById(id)}
+$("tabs").innerHTML=TABS.map(function(t,i){return '<button data-tab="'+t[0]+'" class="'+(i==0?"on":"")+'">'+t[1]+"</button>"}).join("");
+$("tabs").addEventListener("click",function(e){var b=e.target.closest("button");if(!b)return;
+ document.querySelectorAll("#tabs button").forEach(function(x){x.classList.toggle("on",x===b)});
+ document.querySelectorAll(".panel").forEach(function(x){x.classList.toggle("on",x.id==="tab-"+b.dataset.tab)});
+ if(b.dataset.tab==="live"){renderLive();refreshLive();}if(b.dataset.tab==="slip")renderSlip();if(b.dataset.tab==="record"){renderRecord();load();}if(b.dataset.tab==="odds")renderMove();});
 const LZH={'Copa del Rey':'国王杯','Serie A':'意甲','Serie B':'意乙','LALIGA':'西甲','LALIGA 2':'西乙','English Premier League':'英超','Premier League':'英超','Liga Portugal':'葡超','Turkish Super Lig':'土超','Greek Super League':'希超','Saudi Pro League':'沙特联','South African Premiership':'南非超','EFL League One':'英甲','EFL League Two':'英乙','EFL Championship':'英冠','National League':'英全国联','SPFL Championship':'苏冠','Scottish Premiership':'苏超','Keuken Kampioen Divisie':'荷乙','Japanese J1 League':'日职','Japanese J2 League':'日职乙','Liga MX Femenil':'墨女超','Liga MX':'墨超','Carabao Cup':'英联杯','Coppa Italia':'意大利杯','Copa Colombia':'哥杯','Copa Argentina':'阿杯','Coupe de France':'法杯','DFB-Pokal':'德杯','KNVB Cup':'荷杯','Bundesliga':'德甲','Bundesliga 2':'德乙','Ligue 1':'法甲','Ligue 2':'法乙','Eredivisie':'荷甲','UEFA Champions League':'欧冠','UEFA Europa League':'欧联','UEFA Conference League':'欧协联','UEFA Youth League':'青年欧冠','FA Cup':'足总杯','A-League Men':'澳超','A-League Women':'澳女超','A-League':'澳超','Colombian Primera A':'哥甲','Intercontinental Cup':'洲际杯','FIFA Club World Cup':'世俱杯','Club World Cup':'世俱杯','FIFA World Cup':'世界杯','World Cup':'世界杯','Belgian Pro League':'比甲','Austrian Bundesliga':'奥甲','Swiss Super League':'瑞士超','Danish Superliga':'丹超','Swedish Allsvenskan':'瑞典超','Norwegian Eliteserien':'挪超','Finnish Veikkausliiga':'芬超','Major League Soccer':'美职联','MLS':'美职联','Brazilian Serie A':'巴甲','Argentine Primera Division':'阿甲','Korean K League 1':'韩职','K League 1':'韩职','Chinese Super League':'中超','Indian Super League':'印超','Russian Premier League':'俄超','Ukrainian Premier League':'乌超','Czech First League':'捷甲','Polish Ekstraklasa':'波甲','Croatian Football League':'克甲','Serbian SuperLiga':'塞超','Romanian SuperLiga':'罗超','Bulgarian First League':'保甲','Hungarian NB I':'匈甲','Israeli Premier League':'以色列超','Qatar Stars League':'卡星联','UAE Pro League':'阿联酋超','Egyptian Premier League':'埃及超','Moroccan Botola':'摩甲','Chilean Primera Division':'智甲','Peruvian Liga 1':'秘甲','Uruguayan Primera Division':'乌甲','Paraguayan Primera Division':'巴拉甲','Ecuadorian Serie A':'厄甲','Venezuelan Primera Division':'委甲','Costa Rican Primera Division':'哥斯甲','USL Championship':'美冠联','NWSL':'美女超','Women\'s Super League':'英女超','WSL':'英女超','Primera Division':'甲级联赛','Segunda Division':'乙级联赛'};
 const LSTAGE={'Final':'决赛','Finals':'总决赛','Semifinals':'半决赛','Semi-finals':'半决赛','Quarterfinals':'四分之一决赛','Quarter-finals':'四分之一决赛','Round of 32':'32强赛','Round of 16':'16强赛','Round of 64':'64强赛','League Phase':'联赛阶段','Group Stage':'小组赛','Group Phase':'小组赛','Play-offs':'附加赛','Playoffs':'附加赛','Playoff':'附加赛','Apertura':'开幕阶段','Clausura':'闭幕阶段','Qualifying':'资格赛','Qualification':'资格赛','First Round':'第一轮','Second Round':'第二轮','Third Round':'第三轮','Fourth Round':'第四轮','Fifth Round':'第五轮','Relegation Round':'保级轮','Championship Round':'争冠轮','Regular Season':'常规赛','Knockout Round':'淘汰赛','Knockout Phase':'淘汰赛阶段'};
 const LWORD=[['A-League Women','澳女超'],['A-League Men','澳超'],['A-League','澳超'],['Bundesliga','德甲'],['Eredivisie','荷甲'],['Ligue 1','法甲'],['Ligue 2','法乙'],['Serie A','意甲'],['Serie B','意乙'],['FA Cup','足总杯'],['Champions Cup','冠军杯'],['Champions','冠军'],['Unknown','未知'],['UEFA Champions League','欧冠'],['UEFA Europa League','欧联杯'],['UEFA Conference League','欧协联'],['Champions League','欧冠'],['Europa League','欧联'],['Conference League','欧协联'],['Intercontinental Cup','洲际杯'],['Club World Cup','世俱杯'],['World Cup','世界杯'],['Premier League','超级联赛'],['Super League','超级联赛'],['Pro League','职业联赛'],['Primera A','甲级联赛'],['Primera Division','甲级联赛'],['Segunda Division','乙级联赛'],['South African','南非'],['Colombian','哥伦比亚'],['Argentine','阿根廷'],['Brazilian','巴西'],['Mexican','墨西哥'],['Japanese','日本'],['Korean','韩国'],['Chinese','中国'],['Australian','澳大利亚'],['American','美国'],['English','英格兰'],['Scottish','苏格兰'],['Welsh','威尔士'],['Spanish','西班牙'],['Italian','意大利'],['German','德国'],['French','法国'],['Portuguese','葡萄牙'],['Dutch','荷兰'],['Belgian','比利时'],['Turkish','土耳其'],['Greek','希腊'],['Saudi','沙特'],['Russian','俄罗斯'],['Ukrainian','乌克兰'],['Polish','波兰'],['Czech','捷克'],['Croatian','克罗地亚'],['Serbian','塞尔维亚'],['Romanian','罗马尼亚'],['Bulgarian','保加利亚'],['Hungarian','匈牙利'],['Israeli','以色列'],['Egyptian','埃及'],['Moroccan','摩洛哥'],['Chilean','智利'],['Peruvian','秘鲁'],['Uruguayan','乌拉圭'],['Paraguayan','巴拉圭'],['Ecuadorian','厄瓜多尔'],['Venezuelan','委内瑞拉'],['Femenil','女足'],['Women','女足'],['Men','男足'],['Championship','锦标赛'],['Division','级别联赛'],['League','联赛'],['Cup','杯'],['Copa','杯'],['Coppa','杯'],['Coupe','杯'],['Trophy','奖杯赛'],['Shield','盾杯'],['Super','超级'],['First','甲级'],['Second','乙级'],['Third','丙级'],['National','全国'],['Regional','地区'],['Youth','青年'],['Reserve','预备队'],['Friendly','友谊赛'],['International','国际'],['European','欧洲'],['Asian','亚洲'],['African','非洲'],['North American','北美'],['South American','南美'],['Central American','中美'],['Oceania','大洋洲'],['UEFA','欧足联'],['FIFA','国际足联'],['AFC','亚足联'],['CAF','非洲足联'],['CONCACAF','中北美足联'],['CONMEBOL','南美足联'],['EFL','英格兰足球联赛'],['SPFL','苏格兰职业足球联赛']];
@@ -3383,28 +3397,160 @@ const tzh=n=>{let v=TZH[n]||n;return String(v).replace(/FC$/,'').replace(/\bFC\b
 Object.assign(LZH,{'Liga FPD':'哥斯甲','SPFL Premiership':'苏超'});
 Object.assign(TZH,{"Monterrey":"蒙特雷","Arbroath":"阿布罗斯","Inverness Caledonian Thistle":"因弗内斯","Ayr United":"艾尔联","Greenock Morton":"格里诺克莫顿","Alajuelense":"阿拉胡埃伦斯","Cartaginés":"卡塔戈","Western Sydney Wanderers FC":"西悉尼流浪者","Newcastle Jets":"纽卡斯尔喷气机","Bolton Wanderers":"博尔顿","Sheffield United":"谢菲尔德联","Middlesbrough":"米德尔斯堡","Royal Charleroi SC":"沙勒罗瓦","Aldershot Town":"奥尔德肖特","Woking":"沃金","Eastleigh":"伊斯特利","Worthing":"沃辛","AFC Bournemouth":"伯恩茅斯","Blackburn Rovers":"布莱克本","Birmingham City":"伯明翰","Cardiff City":"卡迪夫城","Millwall":"米尔沃尔","Charlton Athletic":"查尔顿","Lincoln City":"林肯城","West Bromwich Albion":"西布朗","Portsmouth":"朴茨茅斯","Watford":"沃特福德","Preston North End":"普雷斯顿","Derby County":"德比郡","Queens Park Rangers":"女王公园巡游者","Bristol City":"布里斯托城","Stoke City":"斯托克城","Wrexham":"雷克瑟姆","Norwich City":"诺维奇","Swansea City":"斯旺西","Celtic":"凯尔特人","Motherwell":"马瑟韦尔","Dundee":"邓迪","St Mirren":"圣米伦","Falkirk":"福尔柯克","Dundee United":"邓迪联","St Johnstone":"圣约翰斯通","Aberdeen":"阿伯丁","KV Kortrijk":"科特赖克","Cercle Brugge KSV":"布鲁日塞尔克","Stockport County":"斯托克波特","Burton Albion":"伯顿","Sheffield Wednesday":"谢菲尔德星期三","Doncaster Rovers":"唐卡斯特","Wigan Athletic":"维冈竞技","Huddersfield Town":"哈德斯菲尔德","Blackpool":"布莱克浦","AFC Wimbledon":"温布尔登","Luton Town":"卢顿","Bromley":"布罗姆利","Notts County":"诺茨郡","Cambridge United":"剑桥联","Oxford United":"牛津联","Plymouth Argyle":"普利茅斯","Peterborough United":"彼得伯勒联","Wycombe Wanderers":"韦康比流浪者","Stevenage":"斯蒂夫尼奇","Reading":"雷丁","Barnet":"巴尼特","Colchester United":"科尔切斯特联","Bristol Rovers":"布里斯托流浪者","Walsall":"沃尔索尔","Cheltenham Town":"切尔滕纳姆","Port Vale":"维尔港","Chesterfield":"切斯特菲尔德","Northampton Town":"北安普顿","Crawley Town":"克劳利","Gillingham":"吉林汉姆","Exeter City":"埃克塞特城","Newport County":"纽波特郡","Fleetwood Town":"弗利特伍德","Crewe Alexandra":"克鲁","Oldham Athletic":"奥尔德姆","York City":"约克城","Rotherham United":"罗瑟汉姆联","Rochdale":"罗奇代尔","Salford City":"索尔福德城","Grimsby Town":"格林斯比","Shrewsbury Town":"什鲁斯伯里","Swindon Town":"斯温登","Tranmere Rovers":"特兰米尔","Accrington Stanley":"阿克灵顿","Barrow":"巴罗","AFC Fylde":"费尔德","Boreham Wood":"博勒姆伍德","Wealdstone":"威尔德斯通","Gateshead":"盖茨黑德","Carlisle United":"卡莱尔联","Harrogate Town":"哈罗盖特","FC Halifax Town":"哈利法克斯","Hartlepool United":"哈特尔浦联","Boston United":"波士顿联","Kidderminster Harriers":"基德明斯特","Forest Green Rovers":"森林绿流浪者","Scunthorpe United":"斯肯索普联","Altrincham":"阿尔特林厄姆","Solihull Moors":"索利哈尔","Tamworth":"塔姆沃思","Southend United":"绍森德联","AFC Hornchurch":"霍恩彻奇","Yeovil Town":"约维尔","Sutton United":"萨顿联","Dunfermline Athletic":"邓弗姆林","Raith Rovers":"拉思流浪者","Livingston":"利文斯顿","Stenhousemuir":"斯滕豪斯缪尔","Partick Thistle":"帕尔蒂克蓟花","Queen's Park":"女王公园"});
 
+function stars(n){n=n||0;return "★".repeat(n)+"☆".repeat(Math.max(0,5-n))}
+function cardHtml(m){
+ var p=m.probs||{},has=p.home!=null;
+ var guard=m.drawGuard&&m.drawGuard.triggered;
+ var h='<div class="card'+(openCards.has(m.id)?' open':'')+'" data-id="'+esc(m.id)+'"><div class="mmeta"><span>'+esc((m.kickoff||"").slice(5))+'</span><span>'+esc(lzh(m.league)||"")+'</span>';
+ if(m.jcCode)h+="<span>"+esc(m.jcCode)+"</span>";
+ if(m.dayKey)h+="<span>销售日 "+esc(m.dayKey)+"</span>";
+ if(m.buyEndTime)h+="<span>停售 "+esc(m.buyEndTime.slice(5,16))+" · 倒计时 <span class=\"countdown\" data-end=\""+esc(m.buyEndTime)+"\">--</span></span>";
+ if(m.singleSpf)h+="<span>胜平负可单关</span>";if(m.singleBf)h+="<span>比分可单关</span>";
+ if(!m.isJc)h+='<span class="src">参考盘 · 不可出票</span>';
+ if(guard)h+='<span class="badge">平局提醒 ≥28%</span>';
+ h+='</div><div class="teams">'+esc(tzh(m.home))+' <span class="vs">VS</span> '+esc(tzh(m.away))+"</div>";
+ if(has){
+  h+='<div class="pcts"><span class="p-home">主胜 <b>'+pct(p.home)+'</b></span><span class="p-draw">平局 <b>'+pct(p.draw)+'</b></span><span class="p-away">客胜 <b>'+pct(p.away)+"</b></span></div>";
+  h+='<div class="bar"><i class="b-home" style="width:'+(p.home*100)+'%"></i><i class="b-draw" style="width:'+(p.draw*100)+'%"></i><i class="b-away" style="width:'+(p.away*100)+'%"></i></div>';
+  var rk=["home","draw","away"].slice().sort(function(a,b){return p[b]-p[a]}),LBL={home:"主胜",draw:"平局",away:"客胜"};
+  h+='<div class="sub"><span>主推 <b>'+esc(m.pickLabel||"—")+'</b></span><span>平局第'+(m.drawRank||"—")+'位</span>'+(m.pick&&m.pick!=="draw"?'<span>'+LBL[m.pick]+'与平局差距 '+((p[m.pick]-p.draw)*100).toFixed(1)+' 个百分点</span>':"")+'<span>前两名差距（'+LBL[rk[0]]+"-"+LBL[rk[1]]+") "+((p[rk[0]]-p[rk[1]])*100).toFixed(1)+' 个百分点</span><span>不确定性 '+esc(m.uncertainty||"—")+'</span><span class="stars">'+stars(m.confidence)+"</span></div>";
+ }else{
+  h+='<div class="sub"><span>数据不全 · 观望（无胜平负概率）</span></div>';
+ }
+ h+='<div class="detail">';
+ var o=m.odds||{};
+ h+="<div>赔率：主 "+(o.home||"—")+" / 平 "+(o.draw||"—")+" / 客 "+(o.away||"—")+(m.handicap?" · 让球 "+m.handicap:"")+"</div>";
+ if(m.modelBestEdge)h+="<div>价值差最高："+esc(m.modelBestEdge.label)+" "+(m.modelBestEdge.edge*100).toFixed(1)+"%（负数即无价值）</div>";
+ if(m.homeForm||m.awayForm)h+="<div>近况：主 "+esc(m.homeForm||"暂无")+" · 客 "+esc(m.awayForm||"暂无")+"</div>";
+ if(m.scorePred&&m.scorePred.length)h+="<div>比分参考："+m.scorePred.slice(0,3).map(function(s){return esc(s.label)+" "+pct(s.prob)}).join(" · ")+"</div>";
+ (m.explain||[]).forEach(function(x){x=String(x).split(m.home).join(tzh(m.home)).split(m.away).join(tzh(m.away));h+="<div>"+esc(x)+"</div>"});
 
+ h+=formHtml(m);
+ if(m.isJc){
+  h+='<div class="play" style="border-top:0;padding-top:0"><h4>胜平负赔率（体彩）· 点选加入串单</h4><div class="odds" style="margin:0">'+["home","draw","away"].map(function(k){return '<div class="odd '+(isSel(m.id,"spf",k)?"sel":"")+'" onclick="event.stopPropagation();toggleSel(\''+m.id+'\',\'spf\',\''+k+'\')"><span>'+LBL[k]+'</span><b>'+(o[k]==null?"--":o[k])+'</b><span>概率 '+pct(p[k])+'</span></div>'}).join("")+'</div></div>';
+  if(m.valueTip)h+='<div class="valueTip '+esc(m.valueTip.kind)+'">'+esc(m.valueTip.text)+'</div>';
+  else if(!has)h+='<div class="valueTip none">无胜平负盘·仅让球，价值差暂无</div>';
+  if(m.rqValueTip)h+='<div class="valueTip '+(m.rqValueTip.edge>-0.02?"candidate":"weak")+'">'+esc(m.rqValueTip.text)+'</div>';
+  if(m.scoreTop3&&m.scoreTop3.length)h+='<div class="scoreTop"><span class="scoreTopLab">比分前三</span>'+m.scoreTop3.map(function(s){return '<span class="scoreCap"><b>'+esc(s.label)+'</b><span>赔率 '+Number(s.odds).toFixed(2)+'</span></span>'}).join("")+'</div>';
+  h+=jcPlays(m);
+ }else{
+  h+=jcPlays(m);
+ }
+ h+='<div class="note">评级 '+esc(m.rating||"—")+"（星级口径不变）· 数据来源："+(m.isJc?"竞彩 SP 去水":"参考盘赔率去水")+"</div>";
+ h+="</div></div>";return h;
+}
+function renderList(){
+ var ms=(DATA.matches||[]).filter(function(m){return (SRC==="jc"?m.isJc:!m.isJc)&&(SRC!=="jc"||day==="all"||m.dayKey===day)});
+ var lg=$("leagueSel").value,q=$("q").value.trim();
+ if(lg)ms=ms.filter(function(m){return (lzh(m.league))===lg});
+ if(q)ms=ms.filter(function(m){return ((tzh(m.home))+(tzh(m.away))).indexOf(q)>=0});
+ var s=$("sortSel").value;
+ ms.sort(function(a,b){
+  if(s==="draw")return ((b.probs||{}).draw||0)-((a.probs||{}).draw||0);
+  if(s==="gap")return (a.gapPp==null?999:a.gapPp)-(b.gapPp==null?999:b.gapPp);
+  return String(a.kickoff).localeCompare(String(b.kickoff));});
+ $("recNote").textContent=SRC==="jc"?("竞彩在售 "+ms.length+" 场 · 点击卡片展开详情"):("参考赛程 "+ms.length+" 场 · 参考盘来源，不可出票 · 点击卡片展开详情");
+ if(!ms.length){
+  $("list").innerHTML='<div class="empty">'+(SRC==="jc"?"暂无在售竞彩。":"暂无参考赛程。")+(SRC==="jc"?'<br><button class="btn" id="goRef">查看参考赛程</button>':"")+"</div>";
+  var g=$("goRef");if(g)g.onclick=function(){setSrc("ref")};
+  return;
+ }
+ $("list").innerHTML=ms.map(cardHtml).join("");tick();
+}
+function setSrc(s){SRC=s;$("srcJc").classList.toggle("on",s==="jc");$("srcRef").classList.toggle("on",s==="ref");fillLeagues();renderList()}
+function fillLeagues(){
+ var seen={},opts='<option value="">全部联赛</option>';
+ (DATA.matches||[]).forEach(function(m){if((SRC==="jc")===!!m.isJc){var l=lzh(m.league);if(l&&!seen[l]){seen[l]=1;opts+='<option>'+esc(l)+"</option>"}}});
+ $("leagueSel").innerHTML=opts;
+}
+$("srcJc").onclick=function(){setSrc("jc")};
+$("srcRef").onclick=function(){setSrc("ref")};
+$("sortSel").onchange=renderList;$("leagueSel").onchange=renderList;$("q").oninput=renderList;
+$("list").addEventListener("click",function(e){if(e.target.closest(".detail"))return;var c=e.target.closest(".card");if(!c)return;c.classList.toggle("open");if(c.classList.contains("open"))openCards.add(c.dataset.id);else openCards.delete(c.dataset.id)});
+function setOddsSrc(s){ODDS_SRC=s;
+ $("oddsJc").classList.toggle("on",s==="jc");
+ $("oddsRef").classList.toggle("on",s==="ref");
+ $("oddsAll").classList.toggle("on",s==="all");
+ renderOdds();}
+$("oddsJc").onclick=function(){setOddsSrc("jc")};
+$("oddsRef").onclick=function(){setOddsSrc("ref")};
+$("oddsAll").onclick=function(){setOddsSrc("all")};
+function renderOdds(){
+ var all=(DATA.matches||[]).filter(function(m){return m.probs&&m.probs.home!=null});
+ var jcN=all.filter(function(m){return m.isJc}).length,refN=all.length-jcN;
+ $("oddsCount").textContent="竞彩 "+jcN+" 场 · 参考 "+refN+" 场";
+ var ms=all.filter(function(m){return ODDS_SRC==="all"?true:ODDS_SRC==="jc"?m.isJc:!m.isJc});
+ if(!ms.length){
+  $("oddsBox").innerHTML='<div class="empty">'+(ODDS_SRC==="jc"?"暂无在售竞彩。":"暂无参考场次。")+
+   (ODDS_SRC==="jc"&&refN?'<br><button class="btn" id="oddsGoRef">查看参考场次（'+refN+' 场）</button>':"")+"</div>";
+  var g=$("oddsGoRef");if(g)g.onclick=function(){setOddsSrc("ref")};
+  return;
+ }
+ ms.sort(function(a,b){return ((b.modelBestEdge||{}).edge||-9)-((a.modelBestEdge||{}).edge||-9)});
+ $("oddsBox").innerHTML="<div style='overflow-x:auto'><table><tr><th class='l'>比赛</th><th>来源</th><th>主/平/客概率</th><th>价值差最高</th></tr>"+
+  ms.map(function(m){var p=m.probs,e=m.modelBestEdge;
+   return "<tr><td class='l'>"+esc(tzh(m.home))+" VS "+esc(tzh(m.away))+"</td><td>"+(m.isJc?"竞彩":"参考")+"</td><td style='white-space:nowrap'>"+pct(p.home)+"/"+pct(p.draw)+"/"+pct(p.away)+"</td><td style='white-space:nowrap'>"+(e?esc(e.label)+" "+(e.edge*100).toFixed(1)+"%":"—")+"</td></tr>"}).join("")+"</table></div>";
+}
+function actualOf(e){if(!e.score)return null;var a=e.score.split("-");if(a.length<2)return null;var h=+a[0],v=+a[1];return h>v?"主胜":h<v?"客胜":"平局"}
+function renderRecord(){
+ var box=$("recordBox");
+ var led=(DATA.ledger||[]).filter(function(e){return e.result==="命中"||e.result==="未中"});
+ var sum=DATA.ledgerSummary||{},all=sum.all||{},dr=sum.draw||{};
+ var h='<div class="statgrid">';
+ h+='<div class="stat"><b>'+pct(all.hitRate)+'</b><span>方向命中率（'+(all.hits||0)+"/"+(all.settled||0)+"）</span></div>";
+ h+='<div class="stat"><b>'+(all.roi==null?"—":(all.roi*100).toFixed(1)+"%")+'</b><span>回报率（模拟每场100元）</span></div>';
+ h+='<div class="stat"><b>'+pct(dr.settled?dr.draws/dr.settled:null)+'</b><span>实际平局率（'+(dr.draws||0)+"/"+(dr.settled||0)+"）</span></div>";
+ h+='<div class="stat"><b>'+pct(dr.missDrawShare)+'</b><span>错场中的平局占比（'+(dr.missDraw||0)+"/"+(dr.misses||0)+"）</span></div></div>";
+ var picks=["主胜","平局","客胜"],mx={};
+ picks.forEach(function(p){mx[p]={主胜:0,平局:0,客胜:0}});
+ led.forEach(function(e){var a=actualOf(e);if(a&&mx[e.pick])mx[e.pick][a]++});
+ h+="<h3>主推与实际赛果（混淆矩阵）</h3><table><tr><th class='l'>主推＼实际</th><th>主胜</th><th>平局</th><th>客胜</th><th>合计</th></tr>";
+ picks.forEach(function(p){var t=mx[p].主胜+mx[p].平局+mx[p].客胜;
+  h+="<tr><td class='l'>"+p+"</td><td>"+mx[p].主胜+"</td><td class='hl'>"+mx[p].平局+"</td><td>"+mx[p].客胜+"</td><td>"+t+"</td></tr>"});
+ h+="</table>";
+ h+="<h3>错场归因</h3><div class='note'>未中 "+(dr.misses||0)+" 场：实际平局 "+(dr.missDraw||0)+" 场 · 主客方向错误 "+(dr.missDirection||0)+" 场。平局覆盖率（防平触发且实际平局）："+(dr.guardCoverage==null?"样本不足（旧账本无锁定概率）":pct(dr.guardCoverage))+"</div>";
+ h+="<h3>评级分组与平局</h3><table><tr><th class='l'>评级</th><th>已结算</th><th>命中率</th><th>实际平局率</th><th>平均预测平局</th><th>预测偏差</th></tr>";
+ ["推荐","谨慎","观望"].forEach(function(g){var a=(sum.groups||{})[g]||{},d=(dr.groups||{})[g]||{};
+  h+="<tr><td class='l'>"+g+"</td><td>"+(a.settled||0)+"</td><td>"+pct(a.hitRate)+"</td><td>"+pct(d.drawRate)+"</td><td>"+(d.avgPredDraw==null?"样本不足":pct(d.avgPredDraw))+"</td><td>"+(d.bias==null?"样本不足":(d.bias*100).toFixed(1)+"pp")+"</td></tr>"});
+ h+="</table>";
+ var byConf={};
+ led.forEach(function(e){var c=e.confidence||"?";byConf[c]=byConf[c]||{n:0,hit:0};byConf[c].n++;if(e.result==="命中")byConf[c].hit++});
+ h+="<h3>不同星级实际命中率</h3><table><tr><th class='l'>星级</th><th>场次</th><th>命中</th><th>命中率</th></tr>";
+ Object.keys(byConf).sort().forEach(function(c){var a=byConf[c];h+="<tr><td class='l'>"+c+" 星</td><td>"+a.n+"</td><td>"+a.hit+"</td><td>"+pct(a.n?a.hit/a.n:null)+"</td></tr>"});
+ h+="</table>";
+ var byLg={};
+ led.forEach(function(e){var l=e.league||"未知";byLg[l]=byLg[l]||{n:0,hit:0,draw:0};byLg[l].n++;if(e.result==="命中")byLg[l].hit++;if(actualOf(e)==="平局")byLg[l].draw++});
+ h+="<h3>分联赛统计</h3><table><tr><th class='l'>联赛</th><th>场次</th><th>命中率</th><th>实际平局</th></tr>";
+ Object.keys(byLg).sort(function(a,b){return byLg[b].n-byLg[a].n}).forEach(function(l){var a=byLg[l];h+="<tr><td class='l'>"+esc(l)+"</td><td>"+a.n+"</td><td>"+pct(a.hit/a.n)+"</td><td>"+a.draw+"</td></tr>"});
+ h+="</table>";
+ h+="<h3>平局概率分箱校准</h3><table><tr><th class='l'>预测平局概率</th><th>样本</th><th>平均预测</th><th>实际平局率</th><th>Brier</th><th>防平触发率</th></tr>";
+ (dr.bins||[]).forEach(function(b){h+="<tr><td class='l'>"+esc(b.label)+"</td><td>"+b.n+"</td><td>"+(b.avgPred==null?"样本不足":pct(b.avgPred))+"</td><td>"+(b.actualRate==null?"样本不足":pct(b.actualRate))+"</td><td>"+(b.brier==null?"—":b.brier.toFixed(3))+"</td><td>"+(b.guardRate==null?"—":pct(b.guardRate))+"</td></tr>"});
+ h+="</table><div class='note'>只统计有锁定概率的已结算条目（当前 "+(dr.probN||0)+" 场），旧账本无概率不编造。</div>";
+ h+="<h3>模型与市场基准对照</h3><table><tr><th class='l'>指标</th><th>市场去水</th><th>天机模型（v4b影子）</th></tr>";
+ ["胜平负命中率","平局识别率","Brier Score","Log Loss","概率校准偏差"].forEach(function(k){
+  h+="<tr><td class='l'>"+k+"</td><td>样本不足</td><td>样本不足（影子验证中）</td></tr>"});
+ h+="</table><div class='note'>同场次、同赛前截点比较；有锁定概率样本攒够后自动出数，禁止模拟填充。v4b 相对去水基准暂无已证明增量，过晋级门禁前不转正。</div>";
+ h+="<h3>账本明细</h3><div style='overflow:auto'><table><tr><th>日期</th><th>编号</th><th>联赛</th><th>对阵</th><th>主推</th><th>SP</th><th>分组</th><th>比分</th><th>结果</th><th>返还</th></tr>"+
+  (DATA.ledger||[]).map(function(r){return "<tr><td>"+esc(String(r.saleDay||"").slice(5))+"</td><td>"+esc(r.code||"")+"</td><td>"+esc(r.league||"")+"</td><td class='l'>"+esc(r.match||"")+"</td><td>"+esc(r.pick||"")+"</td><td>"+(r.sp==null?"":r.sp)+"</td><td>"+esc(r.group||"")+"</td><td>"+esc(r.score||"—")+"</td><td>"+esc(r.result||"未开赛")+"</td><td>"+(r.return==null?"—":r.return)+"</td></tr>"}).join("")+"</table></div>";
+ box.innerHTML=h;
+}
+$("fbClose").onclick=function(){$("fbModal").style.display="none"};
+$("fbModal").addEventListener("click",function(e){if(e.target.id==="fbModal")$("fbModal").style.display="none"});
+$("fbBtn").onclick=async function(){
+ var text=$("fbText").value.trim(),contact=$("fbContact").value.trim(),msg=$("fbMsg");
+ if(text.length<2){msg.textContent="先写两句建议再提交";return}
+ msg.textContent="提交中…";$("fbBtn").disabled=true;
+ try{var file=null;
+  var r=await fetch("/api/feedback",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:text,contact:contact,file:file})});
+  var d=await r.json();if(!r.ok)throw new Error(d.error||"提交失败");
+  $("fbText").value="";msg.textContent="";$("fbModal").style.display="flex";
+ }catch(e){msg.textContent=e.message||"提交失败，请稍后再试"}
+ $("fbBtn").disabled=false;
+};
 
-document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
- document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x===b));
- document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('on',p.id==='p-'+b.dataset.t));
- if(b.dataset.t==='slip')renderSlip(); if(b.dataset.t==='record'){renderRecord();loadData();}
- if(b.dataset.t==='live'){renderLive();refreshLive();} if(b.dataset.t==='move')renderMove();});
-function dayLabel(d){return d.slice(5)}
-function renderDays(){const ds=DATA.saleDays||[];
- if(day!=='all'&&!ds.includes(day))day='all';
- $('dayFilter').innerHTML=[['all','全部销售日'],...ds.map(d=>[d,dayLabel(d)])]
-  .map(([v,l])=>`<button class="${day===v?'on':''}" onclick="day='${v}';SHOW_N=40;renderMatches()">${l}</button>`).join('');}
-function renderSort(){$('sortFilter').innerHTML=[['default','默认排序'],['draw','按平局概率']].map(([v,l])=>`<button class="${sortMode===v?'on':''}" onclick="sortMode='${v}';SHOW_N=40;renderMatches()">${l}</button>`).join('')+`<button class="${onlyJc?'':'on'}" onclick="onlyJc=!onlyJc;SHOW_N=40;renderMatches()">${onlyJc?'含参考场次':'只看竞彩'}</button>`}
-function visible(){const rows=DATA.matches.filter(m=>(day==='all'||m.dayKey===day)&&(!onlyJc||m.isJc)&&(league==='全部'||m.league===league));
- if(sortMode==='draw')return rows.slice().sort((a,b)=>((b.probs?.draw??-1)-(a.probs?.draw??-1))||((b.isJc?1:0)-(a.isJc?1:0))||String(a.kickoff||'').localeCompare(String(b.kickoff||'')));
- return rows.slice().sort((a,b)=>a.dayKey.localeCompare(b.dayKey)||(b.isJc?1:0)-(a.isJc?1:0)||String(a.jcCode||'').localeCompare(String(b.jcCode||'')))}
-function renderLeagues(){const ls=['全部',...new Set(DATA.matches.filter(m=>(day==='all'||m.dayKey===day)&&(!onlyJc||m.isJc)).map(m=>m.league))];
- if(!ls.includes(league))league='全部';
- $('leagueFilter').innerHTML=ls.map(l=>`<button class="${l===league?'on':''}" onclick="league='${l.replace(/'/g,"")}';SHOW_N=40;renderLeagues();renderMatches()">${esc(l==='全部'?'全部':lzh(l))}</button>`).join('');}
 function renderBottom(){const sel=slips[curSlip].sel,n=Object.keys(sel).length;
  const legs=Object.entries(sel);let comb=1;legs.forEach(([id])=>{const m=DATA.matches.find(x=>x.id===id),v=selOf(id);if(m&&v)comb*=Math.max(...v.keys.map(k=>playOdds(m,v.play,k)||1))});
- $('bottomSlip').innerHTML=`<div class="bsInner"><span>串关单（${esc(slips[curSlip].name)}）：${n?n+'场 · 最高组合赔率 '+comb.toFixed(2):'点任意玩法赔率加入串单'}</span><button class="btn" onclick="document.querySelector('[data-t=slip]').click()">去组串单</button></div>`;}
+ $('bottomSlip').innerHTML=`<div class="bsInner"><span>串关单（${esc(slips[curSlip].name)}）：${n?n+'场 · 最高组合赔率 '+comb.toFixed(2):'点任意玩法赔率加入串单'}</span><button class="btn" onclick="document.querySelector('[data-tab=slip]').click()">去组串单</button></div>`;}
 const PLAY={spf:'胜平负',rq:'让球胜平负',bf:'比分',jq:'总进球数',bqc:'半全场'};
 function selOf(id){const v=slips[curSlip].sel[id];if(!v)return null;return Array.isArray(v)?{play:'spf',keys:v}:v}
 function isSel(id,play,k){const v=selOf(id);return !!v&&v.play===play&&v.keys.includes(k)}
@@ -3429,10 +3575,10 @@ function toggleFold(el,id,play){const key=id+'|'+play,willOpen=!el.parentElement
 function foldOpen(m,play){const key=m.id+'|'+play,v=selOf(m.id);
  return !closedPlays.has(key)&&(openPlays.has(key)||(v&&v.play===play))}
 function foldPlay(m,play,title,cells,cls,count){
- return `<details class="play"${foldOpen(m,play)?' open':''}><summary onclick="toggleFold(this,'${m.id}','${play}')">${title} · 点开看全部${count}项</summary><div class="grid ${cls}" style="margin-top:6px">${cells}</div></details>`}
+ return `<details class="play"${foldOpen(m,play)?' open':''}><summary onclick="event.stopPropagation();toggleFold(this,'${m.id}','${play}')">${title} · 点开看全部${count}项</summary><div class="grid ${cls}" style="margin-top:6px">${cells}</div></details>`}
 function cell(m,play,k,label){const odds=playOdds(m,play,k);
  if(odds==null)return `<div class="cell" style="cursor:default"><span>${esc(label)}</span><b>暂无</b></div>`;
- return `<div class="cell ${isSel(m.id,play,k)?'sel':''}" onclick="toggleSel('${m.id}','${play}','${k}')"><span>${esc(label)}</span><b>${odds}</b></div>`}
+ return `<div class="cell ${isSel(m.id,play,k)?'sel':''}" onclick="event.stopPropagation();toggleSel('${m.id}','${play}','${k}')"><span>${esc(label)}</span><b>${odds}</b></div>`}
 function formHtml(m){
  const side=(name,form,record,rank)=>{
   const chips=String(form||'').split('').map(c=>c==='W'?'<span class="fw">胜</span>':c==='D'?'<span class="fd">平</span>':c==='L'?'<span class="fl">负</span>':'').join('');
@@ -3450,7 +3596,7 @@ function jcPlays(m){
  if(Object.keys(so).length){
   const grp=(name,keys)=>`<div class="note" style="margin:6px 0 3px">${name}</div><div class="grid g4">${keys.filter(k=>so[k]).map(k=>cell(m,'bf',k,k)).join('')}</div>`;
   const keys=Object.keys(so);
-  h+=`<details class="play"${foldOpen(m,'bf')?' open':''}><summary onclick="toggleFold(this,'${m.id}','bf')">比分赔率（体彩）· 点开看全部${keys.length}项</summary>`
+  h+=`<details class="play"${foldOpen(m,'bf')?' open':''}><summary onclick="event.stopPropagation();toggleFold(this,'${m.id}','bf')">比分赔率（体彩）· 点开看全部${keys.length}项</summary>`
    +grp('主胜比分',keys.filter(k=>k==='胜其它'||(k.includes(':')&&+k.split(':')[0]>+k.split(':')[1])))
    +grp('平局比分',keys.filter(k=>k==='平其它'||(k.includes(':')&&k.split(':')[0]===k.split(':')[1])))
    +grp('客胜比分',keys.filter(k=>k==='负其它'||(k.includes(':')&&+k.split(':')[0]<+k.split(':')[1])))
@@ -3460,32 +3606,10 @@ function jcPlays(m){
  const HW={'3':'胜','1':'平','0':'负'};
  h+=foldPlay(m,'bqc','半全场',['3-3','3-1','3-0','1-3','1-1','1-0','0-3','0-1','0-0'].map(k=>cell(m,'bqc',k,HW[k[0]]+HW[k[2]])).join(''),'g3',9);
  return h;}
-function card(m){
- const odds=['home','draw','away'].map(k=>`<div class="odd ${isSel(m.id,'spf',k)?'sel':''}" onclick="toggleSel('${m.id}','spf','${k}')"><span>${LBL[k]}</span><b>${m.odds?.[k]??'--'}</b><span>概率 ${pct(m.probs?.[k])}</span></div>`).join('');
- const mp=m.modelProbs, be=m.modelBestEdge;
- const shadow=mp&&be?`<div class="shadow">最高价值差 ${(be.edge*100).toFixed(1)}%（${be.label}）${m.signalText?`<br>公开信号：${esc(m.signalText)}（影子记录）`:''}</div>`:'';
- const vt=(m.isJc?((m.valueTip?`<div class="valueTip ${esc(m.valueTip.kind)}">${esc(m.valueTip.text)}</div>`:'<div class="valueTip none">无胜平负盘·仅让球，价值差暂无</div>')+(m.rqValueTip?`<div class="valueTip ${m.rqValueTip.edge>-0.02?'candidate':'weak'}">${esc(m.rqValueTip.text)}</div>`:'')):'');
- const dg=(mp&&mp.draw>=0.28&&m.odds?.draw)?` <span class="valueTip drawGuard" style="display:inline-block;margin-top:0">${m.isJc?'防平提醒':'防平提醒（参考盘）'}：平局 ${(mp.draw*100).toFixed(1)}% · ${m.isJc?'平SP':'参考平赔'} ${Number(m.odds.draw).toFixed(2)}</span>`:'';
- const _pv=m.probs&&m.probs.home!=null?[m.probs.home,m.probs.draw,m.probs.away].sort((a,b)=>b-a):null;
- const _rk=m.probs&&m.probs.home!=null?['home','draw','away'].slice().sort((a,b)=>m.probs[b]-m.probs[a]):null;
- const drawLine=_rk?`<div class="shadow">平局概率 ${(m.probs.draw*100).toFixed(1)}%（第${m.drawRank??(_rk.indexOf('draw')+1)}）${m.pick&&m.pick!=='draw'?` · ${LBL[m.pick]}与平局差距 ${((m.probs[m.pick]-m.probs.draw)*100).toFixed(1)}个百分点`:''} · 前两名差距（${LBL[_rk[0]]}-${LBL[_rk[1]]}）${((m.probs[_rk[0]]-m.probs[_rk[1]])*100).toFixed(1)}个百分点 · 不确定性 ${esc(m.uncertainty||'--')}${m.isJc?'':' · 参考盘来源'}</div>`:'';
- const scores=(m.scoreTop3||[]).map(s=>`<span class="scoreCap"><b>${esc(s.label)}</b><span>赔率 ${Number(s.odds).toFixed(2)}</span></span>`).join('');
- return `<div class="card${m.isJc?'':' ref'}"><div class="meta"><span class="badge${m.isJc?' jc':''}">${esc(m.jcCode||'参考盘·不可出票')}</span><span>${esc(lzh(m.league))}</span><span>销售日 ${esc(m.dayKey||'')}</span><span>北京时间 ${esc((m.kickoff||'').slice(5))} 开赛</span>
- ${m.buyEndTime?`<span>停售 ${esc(m.buyEndTime.slice(5,16))} · 倒计时 <span class="countdown" data-end="${esc(m.buyEndTime)}">--</span></span>`:''}
- ${m.singleSpf?'<span>胜平负可单关</span>':''}${m.singleBf?'<span>比分可单关</span>':''}</div>
- <div class="teams">${esc(tzh(m.home))} VS ${esc(tzh(m.away))}</div>
- ${formHtml(m)}
- <div class="play" style="border-top:0;padding-top:0"><h4>${m.isJc?'胜平负赔率（体彩）':'胜平负参考赔率（不可出票）'}</h4><div class="odds" style="margin:0">${odds}</div></div>
- <div class="info"><span class="rating r-${esc(m.rating)}">${esc(m.rating)}</span> ${'★'.repeat(m.confidence||1)}${'☆'.repeat(5-(m.confidence||1))}
- 主推 <b>${esc(m.pickLabel||'')}</b>${m.cover?' · 第二名 '+esc(LBL[m.cover]||''):''}${dg}
- ${m.payoutRate?' · 返还率 '+pct(m.payoutRate):''}${m.sourceAgree===false?' · 双源分歧':''}
- ${scores?`<div class="scoreTop"><span class="scoreTopLab">比分前三</span>${scores}</div>`:''}</div>${jcPlays(m)}${(m.explain&&m.explain.length)?`<details class="explain"><summary>智能讲解：为什么主推${esc(m.pickLabel||'')}、概率怎么看</summary>${m.explain.map(e=>`<p>${esc(String(e).split(m.home).join(tzh(m.home)).split(m.away).join(tzh(m.away)))}</p>`).join('')}</details>`:''}${shadow}${drawLine}${vt}</div>`;}
-
-// ---- 今日主推票 / 稳胆榜（空间版元素）----
 function preSale(m){const n=Date.now();return m.state==='pre'&&(!m.isJc||(!m.isEnd&&m.isActive!==false))&&(!m.buyEndTime||new Date(m.buyEndTime.replace(' ','T')+'+08:00')>n)&&(!m.kickoff||new Date(m.kickoff.replace(' ','T')+'+08:00')>n)}
 function topPicks(n){return DATA.matches.filter(m=>m.isJc&&(day==='all'?m.dayKey===(DATA.saleDays?.[0]||DATA.today):m.dayKey===day)&&preSale(m)&&m.pick&&!m.oddsIncomplete)
  .slice().sort((a,b)=>((b.isJc?1:0)-(a.isJc?1:0))||((b.confidence||0)-(a.confidence||0))||((b.probs?.[b.pick]||0)-(a.probs?.[a.pick]||0))||String(a.kickoff||'').localeCompare(String(b.kickoff||''))||String(a.id).localeCompare(String(b.id))).slice(0,n)}
-function renderHero(){const t=topPicks(5);if(!t.length){$('hero').innerHTML='';return}
+function renderHero(){if(SRC!=="jc"){$('hero').innerHTML='';return}const t=topPicks(5);if(!t.length){$('hero').innerHTML='';return}
  const _dk=day==='all'?(DATA.saleDays?.[0]||DATA.today):day;const main=DATA.matches.find(m=>m.id===DATA.heroId&&m.isJc&&m.dayKey===_dk&&preSale(m)&&m.pick&&!m.oddsIncomplete)||t[0];
  $('hero').innerHTML=`<div class="card" style="background:linear-gradient(135deg,#0b5d3b,#12805c);color:#fff">
  <div style="font-size:13px;opacity:.85">今日主推票</div>
@@ -3503,21 +3627,13 @@ function renderHero(){const t=topPicks(5);if(!t.length){$('hero').innerHTML='';r
 function valueBoardHtml(){const _dk=day==='all'?(DATA.saleDays?.[0]||DATA.today):day;const _vb=(DATA.valueBoard||[]).filter(v=>{const m=DATA.matches.find(x=>x.id===v.id);return m&&m.isJc&&m.dayKey===_dk&&preSale(m)&&m.pick&&!m.oddsIncomplete});const vb=_vb.length?_vb:DATA.matches.filter(m=>m.isJc&&m.dayKey===_dk&&preSale(m)&&m.pick&&!m.oddsIncomplete&&m.modelBestEdge).sort((a,b)=>b.modelBestEdge.edge-a.modelBestEdge.edge).slice(0,3).map(m=>({home:m.home,away:m.away,label:m.modelBestEdge.label,odds:m.odds?.[m.modelBestEdge.key],edge:m.modelBestEdge.edge,confidence:m.confidence||1}));
  const hasPos=vb.some(v=>v.edge>0);
  const rows=vb.map((v,i)=>`<div class="rankRow"><div class="rankLeft" style="font-size:${(tzh(v.home).length+tzh(v.away).length)<=10?15:(tzh(v.home).length+tzh(v.away).length)<=13?13.5:12.5}px">${i+1}. <span class="rankTeam">${esc(tzh(v.home))}</span> VS <span class="rankTeam">${esc(tzh(v.away))}</span></div><div class="rankRight"><div class="rankLine"><span class="rankLab">方向：</span><span class="rankVal">${esc(v.label)}</span></div><div class="rankLine"><span class="rankLab">赔率：</span><span class="rankVal">${v.odds??'--'}</span></div><div class="rankLine"><span class="rankLab">价值差：</span><span class="rankVal">${v.edge>=0?'+':''}${(v.edge*100).toFixed(1)}%</span></div><div class="rankStars">${'★'.repeat(v.confidence||1)}${'☆'.repeat(5-(v.confidence||1))}</div></div></div>`).join('');
- return `<div class="card"><b>价值榜</b><div class="note">按天机概率×赔率算价值差排序，只提示不改账本主推；${hasPos?'价值差为正才算候选。':'今日无正价值场次，观望为主，下表为最接近的场次。'}</div>${rows||'<div class="note">今日无正价值场次，观望为主。</div>'}</div>`;}
-let SHOW_N=40;
-function renderMatches(){renderDays();renderHero();renderSort();renderLeagues();renderBottom();
- const vs=visible();let html='',lastDay='';
- for(const m of vs.slice(0,SHOW_N)){if(sortMode!=='draw'&&day==='all'&&m.dayKey!==lastDay){lastDay=m.dayKey;
-   html+=`<div class="dayHead">销售日 ${dayLabel(m.dayKey)}${(DATA.saleDays||[]).includes(m.dayKey)?' · 竞彩在售':''}</div>`}
-  html+=card(m)}
- if(vs.length>SHOW_N)html+=`<div class="card" style="text-align:center"><button class="btn" onclick="SHOW_N+=60;renderMatches()">显示更多（已显示 ${SHOW_N} / 共 ${vs.length} 场）</button></div>`;
- $('matchList').innerHTML=html||'<div class="card">暂无符合条件的场次</div>';tick();}
+ return `<div class="card"><b>价值榜</b><div class="note">按基准概率×赔率算价值差排序，只提示不改账本主推；${hasPos?'价值差为正才算候选。':'今日无正价值场次，观望为主，下表为最接近的场次。'}</div>${rows||'<div class="note">今日无正价值场次，观望为主。</div>'}</div>`;}
 function toggleSel(id,play,k){const s=slips[curSlip].sel;let v=selOf(id);
  if(v&&v.play!==play){toast('同一场一张票只能选一种玩法，已用「'+PLAY[play]+'」替换「'+PLAY[v.play]+'」');v={play,keys:[k]}}
  else if(!v){v={play,keys:[k]}}
  else{const i=v.keys.indexOf(k);if(i>=0)v.keys.splice(i,1);else v.keys.push(k)}
  if(v.keys.length)s[id]=v;else delete s[id];
- renderMatches();renderSlip();}
+ renderList();renderHero();renderBottom();renderSlip();}
 function tick(){document.querySelectorAll('.countdown').forEach(el=>{
  if(!el.dataset.end)return;const end=new Date(el.dataset.end.replace(' ','T')+'+08:00'); let sec=Math.floor((end-Date.now())/1000);
  if(sec<0){el.textContent='已停售';return}
@@ -3533,12 +3649,12 @@ setInterval(tick,1000);
 function combos(arr,k){if(k===0)return[[]];if(arr.length<k)return[];
  const [h,...t]=arr;return combos(t,k-1).map(c=>[h,...c]).concat(combos(t,k));}
 function renderSlip(){
- $('slipTabs').innerHTML=slips.map((s,i)=>`<button class="${i===curSlip?'on':''}" onclick="curSlip=${i};renderSlip();renderMatches()">${esc(s.name)}</button>`).join('');
+ $('slipTabs').innerHTML=slips.map((s,i)=>`<button class="${i===curSlip?'on':''}" onclick="curSlip=${i};renderSlip();renderList();renderHero();renderBottom()">${esc(s.name)}</button>`).join('');
  const sel=slips[curSlip].sel, legs=Object.keys(sel).map(id=>({m:DATA.matches.find(x=>x.id===id),v:selOf(id)})).filter(x=>x.m&&x.v);
  $('slipList').innerHTML=legs.length?legs.map(({m,v})=>`<div class="card"><div class="teams" style="font-size:15px">${esc(m.jcCode||'参考盘·不可出票')} ${esc(tzh(m.home))} VS ${esc(tzh(m.away))}</div>
- <div class="info">玩法：<b>${PLAY[v.play]}</b>${v.play==='rq'?'（'+(m.handicap<0?'主队让'+(-m.handicap)+'球':m.handicap>0?'主队受让'+m.handicap+'球':'')+'）':''} · 点选项可取消，回「今日推荐」可加选/换玩法</div>
- <div>${v.keys.map(k=>`<span class="chip" onclick="toggleSel('${m.id}','${v.play}','${k}')">${esc(optLabel(v.play,k))} @ ${playOdds(m,v.play,k)??'--'} ×</span>`).join('')}</div></div>`).join('')
- :'<div class="card">还没选场次，去「今日推荐」点任意玩法赔率加入：胜平负、让球、比分、总进球、半全场都能串。</div>';
+ <div class="info">玩法：<b>${PLAY[v.play]}</b>${v.play==='rq'?'（'+(m.handicap<0?'主队让'+(-m.handicap)+'球':m.handicap>0?'主队受让'+m.handicap+'球':'')+'）':''} · 点选项可取消，回「推荐」可加选/换玩法</div>
+ <div>${v.keys.map(k=>`<span class="chip" onclick="event.stopPropagation();toggleSel('${m.id}','${v.play}','${k}')">${esc(optLabel(v.play,k))} @ ${playOdds(m,v.play,k)??'--'} ×</span>`).join('')}</div></div>`).join('')
+ :'<div class="card">还没选场次，去「推荐」点任意玩法赔率加入：胜平负、让球、比分、总进球、半全场都能串。</div>';
  const n=legs.length, box=$('slipCalc');
  if(n<1){box.innerHTML='选好场次后这里算注数、组合赔率、最高奖金与理论命中率。';return}
  const limit=Math.min(...legs.map(({v})=>v.play==='bf'?4:8));
@@ -3569,35 +3685,9 @@ function renderSlip(){
   const per=bets?stake/bets:0;
   $('calcOut').innerHTML=`<br>${n}场 · 共 <b>${bets}</b> 注 · 每注 ${per.toFixed(2)} 元 · 最高奖金约 <b>${(maxPay*per).toFixed(2)}</b> 元${scenarios<=300000?` · 理论命中率（至少中一注）约 <b>${pct(hitProb)}</b>`:' · 场次/选项太多，理论命中率略'}`;};
  $('passType').onchange=calc;$('stake').oninput=calc;calc();}
-$('newSlip').onclick=()=>{slips.push({name:'串单'+(slips.length+1),sel:{}});curSlip=slips.length-1;renderSlip();renderMatches()};
-$('delSlip').onclick=()=>{if(slips.length>1){slips.splice(curSlip,1);curSlip=0;renderSlip();renderMatches()}};
-$('clearSlip').onclick=()=>{slips[curSlip].sel={};renderSlip();renderMatches()};
-// ---- 战绩 ----
-function renderRecord(){const rows=Array.isArray(DATA.ledger)?DATA.ledger:[];
- const _ru=$('recordUpdated');if(_ru)_ru.textContent=rows.length?'':'战绩加载中，正在拉取最新账本…';
- const agg=list=>{const done=list.filter(r=>r.result==='命中'||r.result==='未中');
-  const hits=done.filter(r=>r.result==='命中').length,ret=done.reduce((a,r)=>a+(+r.return||0),0);
-  return{total:list.length,settled:done.length,hits,pending:list.length-done.length,
-   hitRate:done.length?Math.round(hits/done.length*100)+'%':'--',
-   roi:done.length?((ret/(100*done.length)-1)*100).toFixed(1)+'%':'--',ret}};
- const groups=['推荐','谨慎','观望'],all=agg(rows);
- $('recordStats').innerHTML=groups.map(g=>{const a=agg(rows.filter(r=>r.group===g));
-  return `<div class="stat"><b>${a.total} 场</b><span>${g}组 · 已结算 ${a.settled} · 命中 ${a.hits} · 命中率 ${a.hitRate} · 回报率 ${a.roi}</span></div>`}).join('')
-  +`<div class="stat"><b>${all.total} 场</b><span>总账 · 已结算 ${all.settled} · 命中 ${all.hits} · 命中率 ${all.hitRate} · 投入 ${100*all.settled} · 返还 ${all.ret} · 回报率 ${all.roi}${all.pending?' · 未开赛 '+all.pending:''}</span></div>`;
- const resHtml=r=>r.result==='命中'?'<span style="color:#0d7a4a;font-weight:700">命中</span>'
-  :r.result==='未中'?'<span style="color:#c0392b">未中</span>'
-  :r.result==='作废'?'<span>作废</span>':'<span>未开赛</span>';
- const ds=DATA.ledgerSummary?.draw;
- if(ds){const pc=v=>v==null?'--':(v*100).toFixed(1)+'%';
-  const grp=['推荐','谨慎','观望'].map(g=>{const x=ds.groups[g]||{};return `<tr><td>${g}组</td><td>${x.settled??0}</td><td>${pc(x.drawRate)}</td><td>${x.probN?pc(x.avgPredDraw):'缺失'}</td><td>${x.probN?((x.bias>=0?'+':'')+(x.bias*100).toFixed(1)+'个百分点'):'样本不足'}</td></tr>`}).join('');
-  const bins=(ds.bins||[]).map(b=>`<tr><td>${esc(b.label)}</td><td>${b.n}</td><td>${pc(b.avgPred)}</td><td>${pc(b.actualRate)}</td><td>${b.brier==null?'--':b.brier.toFixed(3)}</td><td>${pc(b.guardRate)}</td></tr>`).join('');
-  $('drawStats').innerHTML=`<div class="card"><b>平局专项</b><div class="note">已结算 ${ds.settled} 场实际平局 ${ds.draws} 场；未中 ${ds.misses} 场中实际平局 ${ds.missDraw} 场（${pc(ds.missDrawShare)}）、主客方向错误 ${ds.missDirection} 场。锁定概率记录 ${ds.probN} 场${ds.probN?'，防平覆盖实际平局 '+pc(ds.guardCoverage):'（旧账本无锁定概率，缺失不回填，攒新样本后出校准）'}。</div>
-  <div style="overflow:auto"><table><tr><th>分组</th><th>已结算</th><th>实际平局率</th><th>平均预测平局</th><th>预测偏差</th></tr>${grp}</table></div>
-  <div style="overflow:auto;margin-top:8px"><table><tr><th>平局概率区间</th><th>场次</th><th>平均预测</th><th>实际平局率</th><th>Brier</th><th>防平触发率</th></tr>${bins}</table></div></div>`}
- $('recordTable').innerHTML='<tr><th>日期</th><th>编号</th><th>联赛</th><th>对阵</th><th>主推</th><th>SP</th><th>分组</th><th>比分</th><th>结果</th><th>返还</th></tr>'
-  +(rows.length?rows.map(r=>`<tr><td>${esc(String(r.saleDay||'').slice(5))}</td><td>${esc(r.code||'')}</td><td>${esc(r.league||'')}</td><td>${esc(r.match||'')}</td><td>${esc(r.pick||'')}</td><td>${r.sp??''}</td><td>${esc(r.group||'')}</td><td>${esc(r.score||'—')}</td><td>${resHtml(r)}</td><td>${r.return==null?'—':r.return}</td></tr>`).join(''):'<tr><td colspan="10">加载中…</td></tr>');}
-renderRecord();
-// ---- 赔率变化 ----
+$('newSlip').onclick=()=>{slips.push({name:'串单'+(slips.length+1),sel:{}});curSlip=slips.length-1;renderSlip();renderList();renderHero();renderBottom()};
+$('delSlip').onclick=()=>{if(slips.length>1){slips.splice(curSlip,1);curSlip=0;renderSlip();renderList();renderHero();renderBottom()}};
+$('clearSlip').onclick=()=>{slips[curSlip].sel={};renderSlip();renderList();renderHero();renderBottom()};
 function renderMove(){const ms=DATA.matches.filter(m=>m.isJc&&m.probs&&m.refProbs&&m.refProbs.home!=null).slice(0,12);
  $('moveList').innerHTML=ms.map(m=>{const pts=['home','draw','away'].map(k=>{
    const a=m.refProbs[k]*100,b=m.probs[k]*100;
@@ -3684,7 +3774,7 @@ function renderLive(){const ms=(DATA.matches||[]).filter(m=>m.isJc).map(m=>autho
  else h+='<div class="card">当前没有进行中的比赛，下面是今日赛程，开赛后这里自动变成直播沙盘。</div>';
  if(soon.length)h+='<div class="dayHead">今日赛程</div>'+soon.map(liveCard).join('');
  if(fin.length)h+='<div class="dayHead">已完场</div>'+fin.map(liveCard).join('');
- $('liveList').innerHTML=(LIVE_AT?'<div class="note" style="text-align:right">直播数据更新 '+esc(LIVE_AT)+' · 每20秒刷新</div>':'')+h;tick();}
+ $('liveBox').innerHTML=(LIVE_AT?'<div class="note" style="text-align:right">直播数据更新 '+esc(LIVE_AT)+' · 每20秒刷新</div>':'')+h;tick();}
 let LIVE_LOADING=false;
 async function refreshLive(){if(LIVE_LOADING)return;LIVE_LOADING=true;
  try{const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),20000);
@@ -3693,48 +3783,30 @@ async function refreshLive(){if(LIVE_LOADING)return;LIVE_LOADING=true;
   const d=await r.json();
   if(!d||!Array.isArray(d.events)||!d.events.length)throw new Error('空直播数据');
   LIVE_AUTH={};d.events.forEach(e=>{LIVE_AUTH[e.espnId]=e;keepLive(e)});LIVE_AT=d.fetchedAt||'';
-  if($('p-live').classList.contains('on'))renderLive();
- }catch(e){setTimeout(()=>{if($('p-live').classList.contains('on'))refreshLive()},5000)}
+  if($('tab-live').classList.contains('on'))renderLive();
+ }catch(e){setTimeout(()=>{if($('tab-live').classList.contains('on'))refreshLive()},5000)}
  finally{LIVE_LOADING=false}}
-setInterval(()=>{if($('p-live').classList.contains('on'))refreshLive()},20000);
+setInterval(()=>{if($('tab-live').classList.contains('on'))refreshLive()},20000);
 // ---- 数据加载（自动重试，失败保留旧数据不清空）----
 let LOAD_OK=false,LOADING=false;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-async function loadData(){if(LOADING)return;LOADING=true;
- try{let lastErr=null;
-  for(let attempt=0;attempt<6;attempt++){
-   try{const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),20000);
-    const r=await fetch('/api/panel?t='+Date.now(),{signal:ctl.signal,cache:'no-store'});clearTimeout(timer);
-    if(!r.ok)throw new Error('HTTP '+r.status);
-    const d=await r.json();
-    if(!d||!Array.isArray(d.matches)||(!d.matches.length&&d.lastError))throw new Error(d&&d.lastError||'空数据');
-    (DATA.matches||[]).forEach(keepLive);
-    DATA=d;(DATA.matches||[]).forEach(applyKeep);LOAD_OK=true;
-    const _fa=$('fetchedAt');if(_fa)_fa.textContent=DATA.fetchedAt?('数据更新 '+DATA.fetchedAt):'';
-    renderMatches();renderSlip();renderMove();renderLive();renderRecord();return;
-   }catch(e){lastErr=e;if(attempt<5)await sleep([1000,2000,3000,5000,8000][attempt]);}
-  }
-  throw lastErr||new Error('加载失败');
- }catch(e){
-  if(!LOAD_OK){$('matchList').innerHTML='<div class="card">数据加载中，自动重试中…<br><br><button class="btn" onclick="loadData()">立即重试</button></div>';}
-  setTimeout(loadData,10000);
- }finally{LOADING=false;}}
-$('fbClose').onclick=()=>{$('fbModal').style.display='none'};
-$('fbModal').addEventListener('click',e=>{if(e.target.id==='fbModal')$('fbModal').style.display='none'});
-$('fbBtn').onclick=async()=>{
- const text=$('fbText').value.trim(),contact=$('fbContact').value.trim(),msg=$('fbMsg');
- if(text.length<2){msg.textContent='先写两句建议再提交';return}
- msg.textContent='提交中…';$('fbBtn').disabled=true;
- try{
- const r=await fetch('/api/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,contact})});
- const d=await r.json();if(!r.ok)throw new Error(d.error||'提交失败');
- $('fbText').value='';msg.textContent='';$('fbModal').style.display='flex';
- }catch(e){msg.textContent=e.message||'提交失败，请稍后再试'}
- $('fbBtn').disabled=false;
-};
-loadData();setInterval(loadData,5*60*1000);
-setInterval(()=>{if($('p-record').classList.contains('on'))loadData()},60000);
-</script></body></html>"""
+function renderDays(){var ds=DATA.saleDays||[];if(day!=="all"&&ds.indexOf(day)<0)day="all";
+ $("dayFilter").innerHTML=[["all","全部销售日"]].concat(ds.map(function(d){return[d,d.slice(5)]}))
+  .map(function(x){return '<button class="'+(day===x[0]?"on":"")+'" data-day="'+x[0]+'">'+x[1]+"</button>"}).join("");
+ $("dayFilter").querySelectorAll("button").forEach(function(b){b.onclick=function(){day=b.dataset.day;renderDays();renderHero();renderList()}});}
+function load(){
+ fetch("/api/panel?t="+Date.now(),{cache:"no-store"}).then(function(r){return r.json()}).then(function(d){
+  if(!d||!Array.isArray(d.matches))throw new Error("空数据");
+  (DATA.matches||[]).forEach(keepLive);DATA=d;(DATA.matches||[]).forEach(applyKeep);LOAD_OK=true;
+  $("meta").textContent="数据更新 "+(d.fetchedAt||"—")+" · 竞彩 "+(d.jcCount||0)+" 场 · 参考 "+(d.refCount||0)+" 场";
+  renderDays();fillLeagues();renderHero();renderList();renderOdds();renderMove();renderRecord();renderSlip();renderBottom();
+ }).catch(function(){if(!LOAD_OK){$("meta").textContent="数据加载失败，自动重试中…";$("list").innerHTML='<div class="empty">数据加载中，自动重试中…</div>'}
+  setTimeout(load,10000)});
+}
+load();setInterval(load,5*60*1000);
+setInterval(function(){if($("tab-record").classList.contains("on"))load()},60000);
+</script></body></html>
+"""
 
 
 def main():
