@@ -7,6 +7,7 @@
 防同场复制凑样本误导门禁。
 核心任务是面板稳跑攒真实竞彩样本，本脚本纯离线不接线上。"""
 import random, collections, os
+from datetime import datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 def devig_add(odds):
@@ -24,8 +25,10 @@ def smoke():
         except ValueError: pass
     p = devig_add([1.25, 5.5, 9.0])  # 深热门：加法去水不异常飙升
     mult = [1/1.25, 1/5.5, 1/9.0]; mult = [v / sum(mult) for v in mult]
-    assert all(0 < v < 1 for v in p) and abs(sum(p) - 1) < 1e-9
-    assert abs(p[0] - mult[0]) < 0.05, (p, mult)
+    if not (all(0 < v < 1 for v in p) and abs(sum(p) - 1) < 1e-9):
+        raise AssertionError("去水概率异常 %s" % p)
+    if abs(p[0] - mult[0]) >= 0.05:
+        raise AssertionError("深热门去水飙升 %s vs %s" % (p, mult))
     print("冒烟通过: 空数据报错/payout=1.5拦截/赔率<=1拦截/深热门1.25去水%.3f(乘法%.3f)" % (p[0], mult[0]))
 
 def gate(rows, min_n=300, seed=20261221, min_days=30):
@@ -34,14 +37,25 @@ def gate(rows, min_n=300, seed=20261221, min_days=30):
         for k in ("match_id", "date", "league", "ll_cand", "ll_base",
                   "settled", "isPreCutoff"):
             if r.get(k) is None: raise ValueError("门禁输入缺字段 %s" % k)
-        if not r["settled"]: raise ValueError("未结算样本不得进门禁")
-        if not r["isPreCutoff"]: raise ValueError("非停售前截点样本不得进门禁")
+        # 严格布尔校验（2026-12-23评审⑤）：字符串"False"/0 不得蒙混
+        if r["settled"] is not True: raise ValueError("未结算样本不得进门禁")
+        if r["isPreCutoff"] is not True: raise ValueError("非停售前截点样本不得进门禁")
     ids = [str(r["match_id"]) for r in rows]
     if len(set(ids)) != len(ids):
         raise ValueError("重复match_id: %d行仅%d场独立比赛" % (len(ids), len(set(ids))))
     gain = [r["ll_base"] - r["ll_cand"] for r in rows]
+    # 日期解析后按自然日分组（2026-12-23评审⑤）：同日多时间戳只算一天，
+    # 解析失败直接报错，不按原始字符串凑独立比赛日
+    def _day(v):
+        t = str(v).strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try: return datetime.strptime(t[:19], fmt).date().isoformat()
+            except Exception: continue
+        try: return datetime.fromisoformat(t.replace("Z", "+00:00")).date().isoformat()
+        except Exception: raise ValueError("门禁日期无法解析: %r" % v)
+    days_of = [_day(r["date"]) for r in rows]
     by_day = collections.defaultdict(list)
-    for r, g in zip(rows, gain): by_day[r["date"]].append(g)
+    for d, g in zip(days_of, gain): by_day[d].append(g)
     days = list(by_day); rng = random.Random(seed); boots = []
     for _ in range(2000):
         s = [g for d in (rng.choice(days) for _ in days) for g in by_day[d]]
@@ -50,7 +64,7 @@ def gate(rows, min_n=300, seed=20261221, min_days=30):
     bad_win = []
     for key in ("month", "league"):
         w = collections.defaultdict(list)
-        for r, g in zip(rows, gain): w[r["date"][:7] if key == "month" else r["league"]].append(g)
+        for r, d, g in zip(rows, days_of, gain): w[d[:7] if key == "month" else r["league"]].append(g)
         bad_win += ["%s:%s n=%d gain=%.5f" % (key, k, len(v), sum(v)/len(v))
                     for k, v in w.items() if len(v) >= 30 and sum(v)/len(v) < -0.005]
     ok = len(rows) >= min_n and len(days) >= min_days and ci[0] > 0 and not bad_win

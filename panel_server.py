@@ -42,6 +42,8 @@ _LAST_MANUAL_REFRESH = 0.0
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 CACHE_FILE = os.path.join(DATA_DIR, "cache.json")
+COLLECT_STATS_FILE = os.path.join(DATA_DIR, "collect_stats.jsonl")
+PANEL_VERSION = "2026-12-23-oss7"
 SNAPSHOT_FILE = os.path.join(DATA_DIR, "snapshots.jsonl")
 SIGNAL_FILE = os.path.join(DATA_DIR, "signals.jsonl")  # 公开信号影子记录
 LEDGER_FILE = os.path.join(DATA_DIR, "ledger.json")      # 战绩账本（自动结算）
@@ -398,11 +400,19 @@ def _fetch_espn_events(urls):
     return events, errors
 
 
+_ESPN_FETCH_STATS = {"attempts": 0, "successes": 0}
+
+
 def fetch_espn():
     """总表抓昨天至+3天；竞彩联赛按代码补抓昨天至明天，合并去重。"""
-    events, errors = _fetch_espn_events(_espn_urls((-3, -2, -1, 0, 1, 2, 3)))
-    extra, _ = _fetch_espn_events(
-        [u for u in _espn_urls((-1, 0, 1), leagues=True) if "/all/" not in u])
+    _urls1 = _espn_urls((-3, -2, -1, 0, 1, 2, 3))
+    events, errors = _fetch_espn_events(_urls1)
+    _urls2 = [u for u in _espn_urls((-1, 0, 1), leagues=True) if "/all/" not in u]
+    extra, extra_errors = _fetch_espn_events(_urls2)
+    _att = len(_urls1) + len(_urls2)
+    _ESPN_FETCH_STATS.update(
+        {"attempts": _att,
+         "successes": _att - len(errors) - len(extra_errors)})
     seen = {e["espnId"] for e in events}
     for ev in extra:
         if ev["espnId"] not in seen:
@@ -2030,15 +2040,23 @@ def enrich(m, espn=None):
     odds = {k: v for k, v in (m.get("odds") or {}).items() if v}
     # 三项盘完整性（2026-12-22评审①）：缺任一项禁止按两项归一化虚高评级
     _three = ("home", "draw", "away")
-    m["oddsIncomplete"] = bool(odds) and not all(
+    # 空赔率同样算数据不全（2026-12-23评审③），评级/置顶口径一致
+    m["oddsIncomplete"] = not all(
         (odds.get(k) or 0) > 1 for k in _three)
     probs, payout = ({}, None) if m["oddsIncomplete"] else devig(odds)
+    if payout is not None and payout > 1:
+        # 脏盘拦截（2026-12-23评审附带）：返还率>1 的 SP 不可信，
+        # 标数据不全、不出概率/主推/价值候选，payoutRate 保留供排查
+        m["oddsIncomplete"] = True
+        probs = {}
     m["probs"] = {k: round(v, 4) for k, v in probs.items()}
     m["payoutRate"] = payout
 
     _ref = {k: v for k, v in (m.get("refOdds") or {}).items() if v}
-    ref_probs, _ = (devig(_ref) if all((_ref.get(k) or 0) > 1 for k in _three)
-                    else ({}, None))
+    ref_probs, _rp = (devig(_ref) if all((_ref.get(k) or 0) > 1 for k in _three)
+                      else ({}, None))
+    if _rp is not None and _rp > 1:
+        ref_probs = {}
     m["refProbs"] = {k: round(v, 4) for k, v in ref_probs.items()}
 
     pick = max(probs, key=probs.get) if probs else None
@@ -2060,8 +2078,10 @@ def enrich(m, espn=None):
 
     # 让球概率（供串关理论命中率）
     _hodd = {k: v for k, v in (m.get("handicapOdds") or {}).items() if v}
-    h_probs, _ = (devig(_hodd) if all((_hodd.get(k) or 0) > 1 for k in _three)
-                  else ({}, None))
+    h_probs, _hp = (devig(_hodd) if all((_hodd.get(k) or 0) > 1 for k in _three)
+                    else ({}, None))
+    if _hp is not None and _hp > 1:
+        h_probs = {}
     m["handicapProbs"] = {k: round(v, 4) for k, v in h_probs.items()}
 
     # 总进球：优先竞彩总进球 SP，其次 ESPN 大小盘
@@ -2208,7 +2228,7 @@ def match_espn(jc, espn_events, used):
 
     scored = sorted(cands, key=lambda e: -name_score(e))
     best = scored[0]
-    if name_score(best) >= 1:
+    if name_score(best) == 2:   # 双队命中才分配 espnId（2026-12-23评审①）
         if len(scored) > 1 and name_score(scored[1]) == name_score(best):
             return None                     # 同分歧义，宁缺毋滥
         return best
@@ -2299,7 +2319,9 @@ def ledger_summary(entries):
                 "hitRate": round(hits / len(done), 4) if done else None,
                 "stake": stake, "return": ret,
                 "roi": round(ret / stake - 1, 4) if stake else None,
-                "pending": len(rows) - len(done)}
+                "void": sum(1 for r in rows if r.get("result") == "作废"),
+                "pending": sum(1 for r in rows
+                               if r.get("result") not in ("命中", "未中", "作废"))}
     return {"all": agg(entries),
             "groups": {g: agg([r for r in entries if r.get("group") == g])
                        for g in ("推荐", "谨慎", "观望")}}
@@ -2317,6 +2339,19 @@ def _ledger_event(entry, espn_events):
     if eid:
         for ev in espn_events:
             if str(ev.get("espnId")) == str(eid):
+                # ID sanity（2026-12-23评审①）：锁定 ID 若与条目队名/开球
+                # 明显冲突，挂待结算人工核，不把错配坐实
+                he0, ae0 = entry.get("homeEn"), entry.get("awayEn")
+                if he0 and ae0:
+                    def _name_ok(want, got):
+                        w, g = str(want).lower(), str(got or "").lower()
+                        return bool(w and g and (w == g or w in g or g in w))
+                    if not (_name_ok(he0, ev.get("homeEn"))
+                            and _name_ok(ae0, ev.get("awayEn"))):
+                        return None
+                if kt is not None and ev.get("kickoffBj") is not None and \
+                        abs((ev["kickoffBj"] - kt).total_seconds()) > 86400:
+                    return None
                 return ev
         return None   # 已有ID不在抓取列表：挂待结算，禁止降级队名匹配错结
     he, ae = entry.get("homeEn"), entry.get("awayEn")
@@ -2341,7 +2376,7 @@ def _ledger_event(entry, espn_events):
         return s
 
     scored = sorted(cands, key=lambda ev: -name_score(ev))
-    if scored and name_score(scored[0]) >= 1:
+    if scored and name_score(scored[0]) == 2:   # 双队命中才结算
         if len(scored) > 1 and name_score(scored[1]) == name_score(scored[0]):
             return None
         return scored[0]
@@ -2398,7 +2433,7 @@ def settle_ledger(espn_events):
 
 
 
-def _data_quality(matches, ledger_entries, errors):
+def _data_quality(matches, ledger_entries, errors, fetch_stats=None):
     """轻量数据质量监控（后台统计，不新增展示）：缺失/重复/错配/采集。"""
     jc = [m for m in matches if m.get("isJc")]
     ids = [str(m.get("id")) for m in matches]
@@ -2413,6 +2448,12 @@ def _data_quality(matches, ledger_entries, errors):
         "ledgerTotal": len(ledger_entries), "ledgerSettled": len(settled),
         "ledgerDupEspnIds": len(espn_ids) - len(set(espn_ids)),
         "fetchErrors": len(errors or []),
+        # 真实采集成功率（2026-12-23评审④）：尝试/成功计数，非文件解析率
+        "collectAttempts": (fetch_stats or {}).get("attempts"),
+        "collectSuccesses": (fetch_stats or {}).get("successes"),
+        "collectSuccessRate": (
+            round(fetch_stats["successes"] / fetch_stats["attempts"], 4)
+            if fetch_stats and fetch_stats.get("attempts") else None),
     }
 
 
@@ -2420,8 +2461,11 @@ def build_panel():
     """抓取双源并组装面板数据。任一源失败都尽量降级，全部失败抛异常。"""
     errors = []
     jc_matches = {}
+    fetch_stats = {"attempts": 0, "successes": 0}
     try:
+        fetch_stats["attempts"] += 1
         _main_html = fetch_text_gbk(URL_500_MAIN)
+        fetch_stats["successes"] += 1
         jc_matches = parse_500(_main_html)
         if not jc_matches and "暂无赛事信息" not in _main_html \
                 and "总 0 场比赛" not in _main_html:
@@ -2433,7 +2477,9 @@ def build_panel():
         for url, label in ((URL_500_BF, "比分"), (URL_500_JQS, "总进球"),
                            (URL_500_BQC, "半全场")):
             try:
+                fetch_stats["attempts"] += 1
                 extra = parse_500(fetch_text_gbk(url))
+                fetch_stats["successes"] += 1
                 for fid, em in extra.items():
                     if fid in jc_matches:
                         for key in ("scoreOdds", "goalOdds", "halfOdds"):
@@ -2444,6 +2490,18 @@ def build_panel():
 
     espn_events, espn_errors = fetch_espn()
     errors.extend(espn_errors)
+    fetch_stats["attempts"] += _ESPN_FETCH_STATS["attempts"]
+    fetch_stats["successes"] += _ESPN_FETCH_STATS["successes"]
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(COLLECT_STATS_FILE, "a", encoding="utf-8") as _fh:
+            _fh.write(json.dumps(
+                {"ts": now_bj().strftime("%Y-%m-%d %H:%M:%S"),
+                 "attempts": fetch_stats["attempts"],
+                 "successes": fetch_stats["successes"],
+                 "errors": len(errors)}, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
     if not jc_matches and not espn_events:
         raise RuntimeError("双源均抓取失败: " + "; ".join(errors))
@@ -2556,21 +2614,28 @@ def build_panel():
     hero_day = sale_days[0] if sale_days else today.isoformat()
     _now = now_bj().replace(tzinfo=None)
     def _pre_sale(m):
-        """主推/价值榜候选：未停售且未开赛（2026-12-22评审③）。"""
+        """主推/价值榜候选：未停售且未开赛（2026-12-22评审③；
+        2026-12-23评审②补 isEnd/isActive 与时间解析失败不通过）。"""
         if m.get("state") != "pre":
             return False
-        for key, fmt in (("buyEndTime", "%Y-%m-%d %H:%M:%S"),
-                         ("kickoff", "%Y-%m-%d %H:%M")):
+        if m.get("isJc") and (m.get("isEnd") or m.get("isActive") is False):
+            return False
+        for key in ("buyEndTime", "kickoff"):
             v = m.get(key)
             if v:
-                try:
-                    if datetime.strptime(str(v)[:19], fmt) <= _now:
-                        return False
-                except Exception:
-                    pass
+                t = None
+                for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                    try:
+                        t = datetime.strptime(str(v)[:19], fmt)
+                        break
+                    except Exception:
+                        continue
+                if t is None or t <= _now:
+                    return False
         return True
     cands = [m for m in matches
-             if m["dayKey"] == hero_day and _pre_sale(m)]
+             if m["dayKey"] == hero_day and _pre_sale(m)
+             and m.get("pick") and not m.get("oddsIncomplete")]
 
     def hero_key(m):
         prob = (m.get("probs") or {}).get(m.get("pick")) or 0
@@ -2615,6 +2680,7 @@ def build_panel():
         "confidence": m.get("confidence") or 1,
     } for m in value_cands[:3]]
     return {
+        "panelVersion": PANEL_VERSION,
         "valueBoard": value_board,
         "heroId": hero_id, "heroDay": hero_day,
         "fetchedAt": now_bj().strftime("%Y-%m-%d %H:%M:%S"),
@@ -2626,7 +2692,7 @@ def build_panel():
         "refCount": sum(1 for m in matches if not m["isJc"]),
         "espnCount": len(espn_events),
         "signalCoverage": signal_coverage,
-        "dataQuality": _data_quality(matches, ledger_entries, errors),
+        "dataQuality": _data_quality(matches, ledger_entries, errors, fetch_stats),
         "ledger": ledger_entries,
         "ledgerSummary": ledger_summary(ledger_entries),
         "errors": errors,
@@ -2649,7 +2715,9 @@ class PanelStore:
     def _load_cache(self):
         try:
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                self.data = json.load(f)
+                data = json.load(f)
+            # 旧版缓存不混入新版（2026-12-23评审⑥）：版本不一致丢弃重抓
+            self.data = data if data.get("panelVersion") == PANEL_VERSION else None
         except Exception:
             self.data = None
 
@@ -2741,7 +2809,7 @@ class PanelStore:
                     if _m.get("explain"): _m["explain"]=_m["explain"][:2]
                 _ms.append({k:v for k,v in _m.items() if v not in (None,"",[],{}) or k in ("odds","probs")})
             data["matches"]=_ms
-            data["panelVersion"] = "2026-12-22-oss6"
+            data["panelVersion"] = data.get("panelVersion") or PANEL_VERSION
             data["lastError"] = self.last_error
             data["refreshing"] = self.refreshing
             data["ageSec"] = int(self.age() or 0)
@@ -3309,11 +3377,11 @@ function card(m){
  ${scores?`<div class="scoreTop"><span class="scoreTopLab">比分前三</span>${scores}</div>`:''}</div>${jcPlays(m)}${(m.explain&&m.explain.length)?`<details class="explain"><summary>智能讲解：为什么主推${esc(m.pickLabel||'')}、要防什么</summary>${m.explain.map(e=>`<p>${esc(e)}</p>`).join('')}</details>`:''}${shadow}${vt}${dg}</div>`;}
 
 // ---- 今日主推票 / 稳胆榜（空间版元素）----
-function preSale(m){const n=Date.now();return m.state==='pre'&&(!m.buyEndTime||new Date(m.buyEndTime.replace(' ','T')+'+08:00')>n)&&(!m.kickoff||new Date(m.kickoff.replace(' ','T')+'+08:00')>n)}
-function topPicks(n){return DATA.matches.filter(m=>m.isJc&&(day==='all'?m.dayKey===(DATA.saleDays?.[0]||DATA.today):m.dayKey===day)&&preSale(m))
+function preSale(m){const n=Date.now();return m.state==='pre'&&(!m.isJc||(!m.isEnd&&m.isActive!==false))&&(!m.buyEndTime||new Date(m.buyEndTime.replace(' ','T')+'+08:00')>n)&&(!m.kickoff||new Date(m.kickoff.replace(' ','T')+'+08:00')>n)}
+function topPicks(n){return DATA.matches.filter(m=>m.isJc&&(day==='all'?m.dayKey===(DATA.saleDays?.[0]||DATA.today):m.dayKey===day)&&preSale(m)&&m.pick&&!m.oddsIncomplete)
  .slice().sort((a,b)=>((b.isJc?1:0)-(a.isJc?1:0))||((b.confidence||0)-(a.confidence||0))||((b.probs?.[b.pick]||0)-(a.probs?.[a.pick]||0))||String(a.kickoff||'').localeCompare(String(b.kickoff||''))||String(a.id).localeCompare(String(b.id))).slice(0,n)}
 function renderHero(){const t=topPicks(5);if(!t.length){$('hero').innerHTML='';return}
- const main=DATA.matches.find(m=>m.id===DATA.heroId&&m.isJc)||t[0];
+ const _dk=day==='all'?(DATA.saleDays?.[0]||DATA.today):day;const main=DATA.matches.find(m=>m.id===DATA.heroId&&m.isJc&&m.dayKey===_dk&&preSale(m)&&m.pick&&!m.oddsIncomplete)||t[0];
  $('hero').innerHTML=`<div class="card" style="background:linear-gradient(135deg,#0b5d3b,#12805c);color:#fff">
  <div style="font-size:13px;opacity:.85">今日主推票</div>
  <div class="teams" style="color:#fff">${esc(tzh(main.home))} VS ${esc(tzh(main.away))}</div>
@@ -3327,7 +3395,7 @@ function renderHero(){const t=topPicks(5);if(!t.length){$('hero').innerHTML='';r
  <div class="rankLine"><span class="rankLab">赔率：</span><span class="rankVal">${m.odds?.[m.pick]??'--'}</span></div>
  <div class="rankLine"><span class="rankLab">胜率：</span><span class="rankVal">${pct(m.probs?.[m.pick])}</span></div>
  <div class="rankStars">${'★'.repeat(m.confidence||1)}${'☆'.repeat(5-(m.confidence||1))}</div></div></div>`).join('')}</div>${valueBoardHtml()}`;}
-function valueBoardHtml(){const vb=(DATA.valueBoard&&DATA.valueBoard.length)?DATA.valueBoard:DATA.matches.filter(m=>m.isJc&&preSale(m)&&m.modelBestEdge).sort((a,b)=>b.modelBestEdge.edge-a.modelBestEdge.edge).slice(0,3).map(m=>({home:m.home,away:m.away,label:m.modelBestEdge.label,odds:m.odds?.[m.modelBestEdge.key],edge:m.modelBestEdge.edge,confidence:m.confidence||1}));
+function valueBoardHtml(){const _dk=day==='all'?(DATA.saleDays?.[0]||DATA.today):day;const _vb=(DATA.valueBoard||[]).filter(v=>{const m=DATA.matches.find(x=>x.id===v.id);return m&&m.isJc&&m.dayKey===_dk&&preSale(m)&&m.pick&&!m.oddsIncomplete});const vb=_vb.length?_vb:DATA.matches.filter(m=>m.isJc&&m.dayKey===_dk&&preSale(m)&&m.pick&&!m.oddsIncomplete&&m.modelBestEdge).sort((a,b)=>b.modelBestEdge.edge-a.modelBestEdge.edge).slice(0,3).map(m=>({home:m.home,away:m.away,label:m.modelBestEdge.label,odds:m.odds?.[m.modelBestEdge.key],edge:m.modelBestEdge.edge,confidence:m.confidence||1}));
  const hasPos=vb.some(v=>v.edge>0);
  const rows=vb.map((v,i)=>`<div class="rankRow"><div class="rankLeft" style="font-size:${(tzh(v.home).length+tzh(v.away).length)<=10?15:(tzh(v.home).length+tzh(v.away).length)<=13?13.5:12.5}px">${i+1}. <span class="rankTeam">${esc(tzh(v.home))}</span> VS <span class="rankTeam">${esc(tzh(v.away))}</span></div><div class="rankRight"><div class="rankLine"><span class="rankLab">方向：</span><span class="rankVal">${esc(v.label)}</span></div><div class="rankLine"><span class="rankLab">赔率：</span><span class="rankVal">${v.odds??'--'}</span></div><div class="rankLine"><span class="rankLab">价值差：</span><span class="rankVal">${v.edge>=0?'+':''}${(v.edge*100).toFixed(1)}%</span></div><div class="rankStars">${'★'.repeat(v.confidence||1)}${'☆'.repeat(5-(v.confidence||1))}</div></div></div>`).join('');
  return `<div class="card"><b>价值榜</b><div class="note">按天机概率×赔率算价值差排序，只提示不改账本主推；${hasPos?'价值差为正才算候选。':'今日无正价值场次，观望为主，下表为最接近的场次。'}</div>${rows||'<div class="note">今日无正价值场次，观望为主。</div>'}</div>`;}

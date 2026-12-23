@@ -169,7 +169,8 @@ def load_dataset(data_dir):
     max_diff = float(np.abs(move_check - move_stored).max())
     print(f"数据集 {len(rows)} 行，has_move 子集 {len(sub)} 场；原始 CSV {n_files} 个文件；"
           f"收盘赔率全部拼回，move 复核 max|diff|={max_diff:.2e}")
-    assert max_diff < 1e-9, f"move 复核不一致 max|diff|={max_diff:.2e}，停止"  # 2026-12-22评审：校验必须断言
+    if max_diff >= 1e-9:  # 2026-12-23评审⑦：不用 assert，-O 优化模式下仍拦截
+        sys.exit(f"move 复核不一致 max|diff|={max_diff:.2e}，停止")
     data = {
         "rows": sub,
         "years": np.array([int(r["date"][:4]) for r in sub]),
