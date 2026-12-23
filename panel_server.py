@@ -43,7 +43,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 CACHE_FILE = os.path.join(DATA_DIR, "cache.json")
 COLLECT_STATS_FILE = os.path.join(DATA_DIR, "collect_stats.jsonl")
-PANEL_VERSION = "2026-12-23-oss7"
+PANEL_VERSION = "2026-12-23-oss8"
+DISPLAY_MODEL_VERSION = "additive-devig@" + PANEL_VERSION  # 展示基准标识（账本锁定记录用）
 SNAPSHOT_FILE = os.path.join(DATA_DIR, "snapshots.jsonl")
 SIGNAL_FILE = os.path.join(DATA_DIR, "signals.jsonl")  # 公开信号影子记录
 LEDGER_FILE = os.path.join(DATA_DIR, "ledger.json")      # 战绩账本（自动结算）
@@ -860,7 +861,7 @@ def _draw_guard(m):
     if dp is None and devig_dp is None:
         return None
     return {"drawProb": dp, "drawProbModel": dp, "drawProbDevig": devig_dp,
-            "drawSp": dsp,
+            "drawSp": dsp, "threshold": DRAW_GUARD_THRESHOLD,
             "triggered": bool(dp is not None and dp >= DRAW_GUARD_THRESHOLD and dsp),
             "triggeredDevig": bool(devig_dp is not None and devig_dp >= DRAW_GUARD_THRESHOLD and dsp)}
 
@@ -1230,6 +1231,8 @@ def append_snapshots(data):
                 "modelProbsRaw": m.get("modelProbsRaw"),
                 "modelProbsV3": m.get("modelProbsV3"),
                 "modelEdge": m.get("modelEdge"), "drawGuard": _draw_guard(m),
+                "gapPp": m.get("gapPp"), "uncertainty": m.get("uncertainty"),
+                "drawRank": m.get("drawRank"), "modelVersion": m.get("modelVersion"),
                 "modelProbsV4": m.get("modelProbsV4"), "modelProbsV4Version": m.get("modelProbsV4Version"),
                 "state": m.get("state"),
                 "homeScore": m.get("homeScore"), "awayScore": m.get("awayScore"),
@@ -2022,7 +2025,7 @@ def append_signals(data):
                 "kickoff": m.get("kickoff"), "probs": m.get("probs"),
                 "modelProbs": m.get("modelProbs"),
                 "modelProbsRaw": m.get("modelProbsRaw"), "modelProbsV3": m.get("modelProbsV3"), "pick": m.get("pick"),
-                "rating": m.get("rating"), "signals": m.get("signals"), "drawGuard": _draw_guard(m), "modelProbsV4": m.get("modelProbsV4"), "modelProbsV4Version": m.get("modelProbsV4Version"),
+                "rating": m.get("rating"), "signals": m.get("signals"), "drawGuard": _draw_guard(m), "gapPp": m.get("gapPp"), "uncertainty": m.get("uncertainty"), "drawRank": m.get("drawRank"), "modelVersion": m.get("modelVersion"), "modelProbsV4": m.get("modelProbsV4"), "modelProbsV4Version": m.get("modelProbsV4Version"),
                 "state": m.get("state"), "homeScore": m.get("homeScore"),
                 "awayScore": m.get("awayScore"),
                 **_event_time_fields(data, m)})
@@ -2144,6 +2147,21 @@ def enrich(m, espn=None):
                           for k, p in cand[:5]]
 
     shadow_probs(m)
+    # 平局专项（2026-12-23小春批准）：差距与不确定性只展示，
+    # 不改主推/星级/评级；排名第一不等于概率过半，差距小即高不确定。
+    m["modelVersion"] = DISPLAY_MODEL_VERSION
+    if len(probs) == 3:
+        _sorted = sorted(probs.values(), reverse=True)
+        _gap = _sorted[0] - _sorted[1]
+        m["gapPp"] = round(_gap * 100, 1)
+        m["uncertainty"] = "高" if _gap < 0.05 else "中" if _gap < 0.12 else "低"
+        m["drawRank"] = 1 + sum(1 for v in probs.values()
+                                if v > probs["draw"])
+    else:
+        m["gapPp"] = None
+        m["uncertainty"] = None
+        m["drawRank"] = None
+    m["drawGuard"] = _draw_guard(m)
     m["explain"] = build_explain(m, espn)
     return m
 
@@ -2309,6 +2327,82 @@ def load_ledger():
     return []
 
 
+def _draw_stats(entries):
+    """平局专项统计（2026-12-23）：错场归因/分组平局率/分箱校准。
+    只统计已结算；概率类指标只用有锁定 probs 的条目，旧条目缺失
+    如实标样本量，不回填不编造。"""
+    def outcome(r):
+        try:
+            h, a = [int(x) for x in str(r.get("score")).split("-")]
+        except Exception:
+            return None
+        return "主胜" if h > a else "客胜" if h < a else "平局"
+    done = [r for r in entries if r.get("result") in ("命中", "未中")
+            and outcome(r)]
+    misses = [r for r in done if r.get("result") == "未中"]
+    miss_draw = [r for r in misses if outcome(r) == "平局"
+                 and r.get("pick") != "平局"]
+    def prob_draw(r):
+        v = (r.get("probs") or {}).get("draw")
+        return float(v) if isinstance(v, (int, float)) else None
+    groups = {}
+    for g in ("推荐", "谨慎", "观望"):
+        rows = [r for r in done if r.get("group") == g]
+        prows = [r for r in rows if prob_draw(r) is not None]
+        groups[g] = {
+            "settled": len(rows),
+            "draws": sum(1 for r in rows if outcome(r) == "平局"),
+            "drawRate": (round(sum(1 for r in rows
+                                   if outcome(r) == "平局") / len(rows), 4)
+                         if rows else None),
+            "probN": len(prows),
+            "avgPredDraw": (round(sum(prob_draw(r) for r in prows)
+                                  / len(prows), 4) if prows else None),
+            "bias": (round(sum(prob_draw(r) for r in prows) / len(prows)
+                           - sum(1 for r in prows
+                                 if outcome(r) == "平局") / len(prows), 4)
+                     if prows else None),
+        }
+    bins = []
+    prows_all = [r for r in done if prob_draw(r) is not None]
+    for lo, hi, lab in ((0, .20, "<20%"), (.20, .24, "20-24%"),
+                        (.24, .28, "24-28%"), (.28, .30, "28-30%"),
+                        (.30, 1.01, "≥30%")):
+        rows = [r for r in prows_all if lo <= prob_draw(r) < hi]
+        bins.append({
+            "label": lab, "n": len(rows),
+            "avgPred": (round(sum(prob_draw(r) for r in rows)
+                              / len(rows), 4) if rows else None),
+            "actualRate": (round(sum(1 for r in rows
+                                     if outcome(r) == "平局")
+                                 / len(rows), 4) if rows else None),
+            "brier": (round(sum((prob_draw(r)
+                                 - (1 if outcome(r) == "平局" else 0)) ** 2
+                                for r in rows) / len(rows), 4)
+                      if rows else None),
+            "guardRate": (round(sum(1 for r in rows
+                                    if (r.get("drawGuard") or {})
+                                    .get("triggered")) / len(rows), 4)
+                          if rows else None),
+        })
+    actual_draws = [r for r in prows_all if outcome(r) == "平局"]
+    return {
+        "settled": len(done), "misses": len(misses),
+        "missDraw": len(miss_draw),
+        "missDirection": len(misses) - len(miss_draw),
+        "missDrawShare": (round(len(miss_draw) / len(misses), 4)
+                          if misses else None),
+        "draws": sum(1 for r in done if outcome(r) == "平局"),
+        "probN": len(prows_all),
+        "guardCoverage": (round(sum(1 for r in actual_draws
+                                    if (r.get("drawGuard") or {})
+                                    .get("triggered"))
+                                / len(actual_draws), 4)
+                          if actual_draws else None),
+        "groups": groups, "bins": bins,
+    }
+
+
 def ledger_summary(entries):
     def agg(rows):
         done = [r for r in rows if r.get("result") in ("命中", "未中")]
@@ -2324,7 +2418,8 @@ def ledger_summary(entries):
                                if r.get("result") not in ("命中", "未中", "作废"))}
     return {"all": agg(entries),
             "groups": {g: agg([r for r in entries if r.get("group") == g])
-                       for g in ("推荐", "谨慎", "观望")}}
+                       for g in ("推荐", "谨慎", "观望")},
+            "draw": _draw_stats(entries)}
 
 
 def _ledger_event(entry, espn_events):
@@ -3215,7 +3310,7 @@ footer{max-width:920px;margin:0 auto;padding:6px 14px 30px;font-size:12px;color:
 <main>
 <section class="panel on" id="p-today">
 <div class="note" id="fetchedAt" style="text-align:right"></div><div class="toolbar daybar" id="dayFilter"></div>
-<div id="hero"></div><div class="toolbar" id="leagueFilter"></div><div id="matchList"></div></section>
+<div id="hero"></div><div class="toolbar" id="sortFilter"></div><div class="toolbar" id="leagueFilter"></div><div id="matchList"></div></section>
 
 <section class="panel" id="p-live">
 <div id="liveList"></div></section>
@@ -3231,7 +3326,7 @@ footer{max-width:920px;margin:0 auto;padding:6px 14px 30px;font-size:12px;color:
 <section class="panel" id="p-record">
 <div id="recordContent">
 <p class="note" id="recordUpdated">战绩加载中…</p>
-<div class="statgrid" id="recordStats"></div>
+<div class="statgrid" id="recordStats"></div><div id="drawStats"></div>
 <div class="card" style="padding:0;overflow:auto"><table id="recordTable"></table></div>
 </div>
 </section>
@@ -3253,7 +3348,8 @@ footer{max-width:920px;margin:0 auto;padding:6px 14px 30px;font-size:12px;color:
 <p><b>价值差</b>：价值差＝基准概率（赔率加法去水）×赔率－1。大于0是价值候选，－2%～0接近合理，－8%以下观望。例：概率56%、赔率1.70，价值差约－4.8%，长期每投100约亏4.8。热门低赔容易中但价值为负，不适合串关。</p>
 <p><b>让球价值</b>：同理算让球盘，方向是让球后的主胜/平/客胜，串关选让球时参考。</p>
 <p><b>基准与影子模型</b>：卡片展示的概率与价值差均为纯加法去水基准。旧v3模型因训练/推理口径不一致已退出展示、冻结存档后台对照；v4b继续影子运行验证，尚未证明增量、不转正、不展示。因果信号只在后台记录，不改展示概率与账本主推。</p>
-<p><b>防平</b>：平局概率高（28%以上）的场次卡片会标「防平」。防平是买保险、不是有价值：串关避开或双选防一手，单买平长期期望仍为负。</p>
+<p><b>防平</b>：平局概率28%以上的场次卡片会标「防平」（参考场次标「防平（参考盘）」，来源是参考盘不是体彩）。防平是买保险、不是有价值：串关避开或双选防一手，单买平长期期望仍为负。平局概率排第一时主推会如实显示平局，不设比例。</p>
+<p><b>平局与不确定性</b>：每张卡显示平局概率及排名、第一与第二概率的差距和不确定性（差距小于5个百分点为高、5到12为中、大于12为低）。排名第一不等于概率过半：三项接近时主推只是相对最可能，不确定性高就更适合观望或防一手。推荐页可按平局概率排序，并可切换含参考场次（参考盘不可出票）。</p>
 <p><b>数据</b>：面板精简展示，后台全量收集：体彩SP每10分钟快照、参考盘、排名近况、首发伤停、新闻、天气距离、直播沙盘轨迹。抓不到如实暂无，不编造，不用内幕传闻。</p>
 <p><b>直播/赔率</b>：直播只播体彩场次沙盘；赔率页是竞彩与参考盘概率对比，快照攒够后显示真实走势。</p>
 <p><b>建议</b>：建议页提交不公开，整理后商议再改，不擅自改面板。</p>
@@ -3264,7 +3360,7 @@ footer{max-width:920px;margin:0 auto;padding:6px 14px 30px;font-size:12px;color:
 <div id="bottomSlip"></div><div id="toast"></div>
 <script>
 let DATA={today:'',tomorrow:'',matches:[]};
-let day='all', onlyJc=true, league='全部';
+let day='all', onlyJc=true, league='全部', sortMode='default';
 let slips=[{name:'串单1',sel:{}}], curSlip=0;
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const pct=v=>v==null?'--':Math.round(v*100)+'%';
@@ -3296,7 +3392,10 @@ function renderDays(){const ds=DATA.saleDays||[];
  if(day!=='all'&&!ds.includes(day))day='all';
  $('dayFilter').innerHTML=[['all','全部销售日'],...ds.map(d=>[d,dayLabel(d)])]
   .map(([v,l])=>`<button class="${day===v?'on':''}" onclick="day='${v}';SHOW_N=40;renderMatches()">${l}</button>`).join('');}
-function visible(){return DATA.matches.slice().sort((a,b)=>a.dayKey.localeCompare(b.dayKey)||(b.isJc?1:0)-(a.isJc?1:0)||String(a.jcCode||'').localeCompare(String(b.jcCode||''))).filter(m=>(day==='all'||m.dayKey===day)&&(!onlyJc||m.isJc)&&(league==='全部'||m.league===league))}
+function renderSort(){$('sortFilter').innerHTML=[['default','默认排序'],['draw','按平局概率']].map(([v,l])=>`<button class="${sortMode===v?'on':''}" onclick="sortMode='${v}';SHOW_N=40;renderMatches()">${l}</button>`).join('')+`<button class="${onlyJc?'':'on'}" onclick="onlyJc=!onlyJc;SHOW_N=40;renderMatches()">${onlyJc?'含参考场次':'只看竞彩'}</button>`}
+function visible(){const rows=DATA.matches.filter(m=>(day==='all'||m.dayKey===day)&&(!onlyJc||m.isJc)&&(league==='全部'||m.league===league));
+ if(sortMode==='draw')return rows.slice().sort((a,b)=>((b.probs?.draw??-1)-(a.probs?.draw??-1))||((b.isJc?1:0)-(a.isJc?1:0))||String(a.kickoff||'').localeCompare(String(b.kickoff||'')));
+ return rows.slice().sort((a,b)=>a.dayKey.localeCompare(b.dayKey)||(b.isJc?1:0)-(a.isJc?1:0)||String(a.jcCode||'').localeCompare(String(b.jcCode||'')))}
 function renderLeagues(){const ls=['全部',...new Set(DATA.matches.filter(m=>(day==='all'||m.dayKey===day)&&(!onlyJc||m.isJc)).map(m=>m.league))];
  if(!ls.includes(league))league='全部';
  $('leagueFilter').innerHTML=ls.map(l=>`<button class="${l===league?'on':''}" onclick="league='${l.replace(/'/g,"")}';SHOW_N=40;renderLeagues();renderMatches()">${esc(l==='全部'?'全部':lzh(l))}</button>`).join('');}
@@ -3363,7 +3462,9 @@ function card(m){
  const mp=m.modelProbs, be=m.modelBestEdge;
  const shadow=mp?`<div class="shadow">基准概率（加法去水）：主胜 ${pct(mp.home)} 平 ${pct(mp.draw)} 客胜 ${pct(mp.away)}${be?` · 最高价值差 ${(be.edge*100).toFixed(1)}%（${be.label}）`:''}${m.signalText?`<br>公开信号：${esc(m.signalText)}（影子记录）`:''}</div>`:'';
  const vt=(m.isJc?((m.valueTip?`<div class="valueTip ${esc(m.valueTip.kind)}">${esc(m.valueTip.text)}</div>`:'<div class="valueTip none">无胜平负盘·仅让球，价值差暂无</div>')+(m.rqValueTip?`<div class="valueTip ${m.rqValueTip.edge>-0.02?'candidate':'weak'}">${esc(m.rqValueTip.text)}</div>`:'')):'');
- const dg=(m.isJc&&mp&&mp.draw>=0.28&&m.odds?.draw)?`<div class="valueTip drawGuard">防平：平局概率 ${pct(mp.draw)} · 平SP ${Number(m.odds.draw).toFixed(2)}</div>`:'';
+ const dg=(mp&&mp.draw>=0.28&&m.odds?.draw)?`<div class="valueTip drawGuard">${m.isJc?'防平':'防平（参考盘）'}：平局概率 ${(mp.draw*100).toFixed(1)}% · ${m.isJc?'平SP':'参考平赔'} ${Number(m.odds.draw).toFixed(2)}</div>`:'';
+ const _pv=m.probs&&m.probs.home!=null?[m.probs.home,m.probs.draw,m.probs.away].sort((a,b)=>b-a):null;
+ const drawLine=_pv?`<div class="shadow">平局概率 ${(m.probs.draw*100).toFixed(1)}%（第${m.drawRank??(1+_pv.filter(v=>v>m.probs.draw).length)}）· 差距 ${(m.gapPp??((_pv[0]-_pv[1])*100)).toFixed(1)}个百分点 · 不确定性 ${esc(m.uncertainty||((_pv[0]-_pv[1])<0.05?'高':(_pv[0]-_pv[1])<0.12?'中':'低'))}${m.isJc?'':' · 参考盘来源'}</div>`:'';
  const scores=(m.scoreTop3||[]).map(s=>`<span class="scoreCap"><b>${esc(s.label)}</b><span>赔率 ${Number(s.odds).toFixed(2)}</span></span>`).join('');
  return `<div class="card${m.isJc?'':' ref'}"><div class="meta"><span class="badge${m.isJc?' jc':''}">${esc(m.jcCode||'参考盘·不可出票')}</span><span>${esc(lzh(m.league))}</span><span>销售日 ${esc(m.dayKey||'')}</span><span>北京时间 ${esc((m.kickoff||'').slice(5))} 开赛</span>
  ${m.buyEndTime?`<span>停售 ${esc(m.buyEndTime.slice(5,16))} · 倒计时 <span class="countdown" data-end="${esc(m.buyEndTime)}">--</span></span>`:''}
@@ -3374,7 +3475,7 @@ function card(m){
  <div class="info"><span class="rating r-${esc(m.rating)}">${esc(m.rating)}</span> ${'★'.repeat(m.confidence||1)}${'☆'.repeat(5-(m.confidence||1))}
  主推 <b>${esc(m.pickLabel||'')}</b>${m.coverLabel?' · 防'+esc(m.coverLabel.replace('防','')):''}
  ${m.payoutRate?' · 返还率 '+pct(m.payoutRate):''}${m.sourceAgree===false?' · 双源分歧':''}
- ${scores?`<div class="scoreTop"><span class="scoreTopLab">比分前三</span>${scores}</div>`:''}</div>${jcPlays(m)}${(m.explain&&m.explain.length)?`<details class="explain"><summary>智能讲解：为什么主推${esc(m.pickLabel||'')}、要防什么</summary>${m.explain.map(e=>`<p>${esc(e)}</p>`).join('')}</details>`:''}${shadow}${vt}${dg}</div>`;}
+ ${scores?`<div class="scoreTop"><span class="scoreTopLab">比分前三</span>${scores}</div>`:''}</div>${jcPlays(m)}${(m.explain&&m.explain.length)?`<details class="explain"><summary>智能讲解：为什么主推${esc(m.pickLabel||'')}、要防什么</summary>${m.explain.map(e=>`<p>${esc(e)}</p>`).join('')}</details>`:''}${shadow}${drawLine}${vt}${dg}</div>`;}
 
 // ---- 今日主推票 / 稳胆榜（空间版元素）----
 function preSale(m){const n=Date.now();return m.state==='pre'&&(!m.isJc||(!m.isEnd&&m.isActive!==false))&&(!m.buyEndTime||new Date(m.buyEndTime.replace(' ','T')+'+08:00')>n)&&(!m.kickoff||new Date(m.kickoff.replace(' ','T')+'+08:00')>n)}
@@ -3400,9 +3501,9 @@ function valueBoardHtml(){const _dk=day==='all'?(DATA.saleDays?.[0]||DATA.today)
  const rows=vb.map((v,i)=>`<div class="rankRow"><div class="rankLeft" style="font-size:${(tzh(v.home).length+tzh(v.away).length)<=10?15:(tzh(v.home).length+tzh(v.away).length)<=13?13.5:12.5}px">${i+1}. <span class="rankTeam">${esc(tzh(v.home))}</span> VS <span class="rankTeam">${esc(tzh(v.away))}</span></div><div class="rankRight"><div class="rankLine"><span class="rankLab">方向：</span><span class="rankVal">${esc(v.label)}</span></div><div class="rankLine"><span class="rankLab">赔率：</span><span class="rankVal">${v.odds??'--'}</span></div><div class="rankLine"><span class="rankLab">价值差：</span><span class="rankVal">${v.edge>=0?'+':''}${(v.edge*100).toFixed(1)}%</span></div><div class="rankStars">${'★'.repeat(v.confidence||1)}${'☆'.repeat(5-(v.confidence||1))}</div></div></div>`).join('');
  return `<div class="card"><b>价值榜</b><div class="note">按天机概率×赔率算价值差排序，只提示不改账本主推；${hasPos?'价值差为正才算候选。':'今日无正价值场次，观望为主，下表为最接近的场次。'}</div>${rows||'<div class="note">今日无正价值场次，观望为主。</div>'}</div>`;}
 let SHOW_N=40;
-function renderMatches(){renderDays();renderHero();renderLeagues();renderBottom();
+function renderMatches(){renderDays();renderHero();renderSort();renderLeagues();renderBottom();
  const vs=visible();let html='',lastDay='';
- for(const m of vs.slice(0,SHOW_N)){if(day==='all'&&m.dayKey!==lastDay){lastDay=m.dayKey;
+ for(const m of vs.slice(0,SHOW_N)){if(sortMode!=='draw'&&day==='all'&&m.dayKey!==lastDay){lastDay=m.dayKey;
    html+=`<div class="dayHead">销售日 ${dayLabel(m.dayKey)}${(DATA.saleDays||[]).includes(m.dayKey)?' · 竞彩在售':''}</div>`}
   html+=card(m)}
  if(vs.length>SHOW_N)html+=`<div class="card" style="text-align:center"><button class="btn" onclick="SHOW_N+=60;renderMatches()">显示更多（已显示 ${SHOW_N} / 共 ${vs.length} 场）</button></div>`;
@@ -3482,6 +3583,13 @@ function renderRecord(){const rows=Array.isArray(DATA.ledger)?DATA.ledger:[];
  const resHtml=r=>r.result==='命中'?'<span style="color:#0d7a4a;font-weight:700">命中</span>'
   :r.result==='未中'?'<span style="color:#c0392b">未中</span>'
   :r.result==='作废'?'<span>作废</span>':'<span>未开赛</span>';
+ const ds=DATA.ledgerSummary?.draw;
+ if(ds){const pc=v=>v==null?'--':(v*100).toFixed(1)+'%';
+  const grp=['推荐','谨慎','观望'].map(g=>{const x=ds.groups[g]||{};return `<tr><td>${g}组</td><td>${x.settled??0}</td><td>${pc(x.drawRate)}</td><td>${x.probN?pc(x.avgPredDraw):'缺失'}</td><td>${x.probN?((x.bias>=0?'+':'')+(x.bias*100).toFixed(1)+'个百分点'):'样本不足'}</td></tr>`}).join('');
+  const bins=(ds.bins||[]).map(b=>`<tr><td>${esc(b.label)}</td><td>${b.n}</td><td>${pc(b.avgPred)}</td><td>${pc(b.actualRate)}</td><td>${b.brier==null?'--':b.brier.toFixed(3)}</td><td>${pc(b.guardRate)}</td></tr>`).join('');
+  $('drawStats').innerHTML=`<div class="card"><b>平局专项</b><div class="note">已结算 ${ds.settled} 场实际平局 ${ds.draws} 场；未中 ${ds.misses} 场中实际平局 ${ds.missDraw} 场（${pc(ds.missDrawShare)}）、主客方向错误 ${ds.missDirection} 场。锁定概率记录 ${ds.probN} 场${ds.probN?'，防平覆盖实际平局 '+pc(ds.guardCoverage):'（旧账本无锁定概率，缺失不回填，攒新样本后出校准）'}。</div>
+  <div style="overflow:auto"><table><tr><th>分组</th><th>已结算</th><th>实际平局率</th><th>平均预测平局</th><th>预测偏差</th></tr>${grp}</table></div>
+  <div style="overflow:auto;margin-top:8px"><table><tr><th>平局概率区间</th><th>场次</th><th>平均预测</th><th>实际平局率</th><th>Brier</th><th>防平触发率</th></tr>${bins}</table></div></div>`}
  $('recordTable').innerHTML='<tr><th>日期</th><th>编号</th><th>联赛</th><th>对阵</th><th>主推</th><th>SP</th><th>分组</th><th>比分</th><th>结果</th><th>返还</th></tr>'
   +(rows.length?rows.map(r=>`<tr><td>${esc(String(r.saleDay||'').slice(5))}</td><td>${esc(r.code||'')}</td><td>${esc(r.league||'')}</td><td>${esc(r.match||'')}</td><td>${esc(r.pick||'')}</td><td>${r.sp??''}</td><td>${esc(r.group||'')}</td><td>${esc(r.score||'—')}</td><td>${resHtml(r)}</td><td>${r.return==null?'—':r.return}</td></tr>`).join(''):'<tr><td colspan="10">加载中…</td></tr>');}
 renderRecord();
