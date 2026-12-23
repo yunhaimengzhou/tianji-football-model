@@ -43,7 +43,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 CACHE_FILE = os.path.join(DATA_DIR, "cache.json")
 COLLECT_STATS_FILE = os.path.join(DATA_DIR, "collect_stats.jsonl")
-PANEL_VERSION = "2026-12-23-oss11"
+PANEL_VERSION = "2026-12-23-oss12"
 DISPLAY_MODEL_VERSION = "additive-devig@" + PANEL_VERSION  # 展示基准标识（账本锁定记录用）
 SNAPSHOT_FILE = os.path.join(DATA_DIR, "snapshots.jsonl")
 SIGNAL_FILE = os.path.join(DATA_DIR, "signals.jsonl")  # 公开信号影子记录
@@ -1557,27 +1557,74 @@ _FD_LOCK = threading.Lock()
 _FD_MAX_PER_7D = 2
 
 def _fd_reserve_download():
-    """预留一次下载额度（失败也计数）。返回 True 才允许发起请求。"""
+    """预留一次下载额度（失败也计数）。返回 True 才允许发起请求。
+
+    fail-closed（2026-12-23-oss12）：只有预算文件不存在（首次初始化）
+    才从零计数；文件存在但损坏/不可读/字段或时间戳非法时暂停下载并告警，
+    绝不把次数重置为零（旧版 except 后 attempts=[] 会在文件损坏时放行超限下载）。
+    调用方据此走旧缓存。损坏文件不覆写，保留现场待人工核查。
+
+    并发结论：线上为 systemd 单实例，线程锁 + 原子替换本已足够；另加
+    标准库 fcntl 文件锁防手动双开/第二实例跨进程竞态，无新依赖，
+    拿不到锁同样 fail-closed 暂停下载。
+    """
     with _FD_LOCK:
         now = time.time()
-        try:
-            with open(_FD_BUDGET_FILE, encoding="utf-8") as f:
-                attempts = [float(t) for t in json.load(f).get("attempts", [])]
-        except Exception:
-            attempts = []
-        attempts = [t for t in attempts if now - t < 7 * 86400]
-        if len(attempts) >= _FD_MAX_PER_7D:
-            return False
-        attempts.append(now)
+        lock_f = None
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
-            tmp = _FD_BUDGET_FILE + ".new"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"attempts": attempts}, f)
-            os.replace(tmp, _FD_BUDGET_FILE)
-        except Exception:
-            return False  # 预算落盘失败就不下载，宁可缺数据不超限
-        return True
+            lock_f = open(_FD_BUDGET_FILE + ".lock", "a+")
+            import fcntl as _fcntl
+            _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_EX)
+        except Exception as e:
+            print("[天机] Football-Data 下载预算锁获取失败，已暂停自动下载（保留旧缓存）: %r" % (e,), flush=True)
+            if lock_f is not None:
+                try:
+                    lock_f.close()
+                except Exception:
+                    pass
+            return False
+        try:
+            try:
+                with open(_FD_BUDGET_FILE, encoding="utf-8") as f:
+                    saved = json.load(f)
+            except FileNotFoundError:
+                attempts = []  # 首次初始化：无历史记录，允许从零计数
+            except Exception as e:
+                print("[天机] Football-Data 下载预算文件损坏或不可读，已暂停自动下载（保留旧缓存）: %r" % (e,), flush=True)
+                return False
+            else:
+                raw = saved.get("attempts") if isinstance(saved, dict) else None
+                # 字段缺失/类型错误/元素非有限数值/时间戳非法（含明显未来）一律视为损坏
+                if (not isinstance(raw, list)
+                        or any(isinstance(t, bool) or not isinstance(t, (int, float))
+                               or not math.isfinite(t) or t <= 0 or t > now + 300
+                               for t in raw)):
+                    print("[天机] Football-Data 下载预算记录字段非法，已暂停自动下载（保留旧缓存）", flush=True)
+                    return False
+                attempts = [float(t) for t in raw]
+            attempts = [t for t in attempts if now - t < 7 * 86400]
+            if len(attempts) >= _FD_MAX_PER_7D:
+                return False
+            attempts.append(now)
+            try:
+                tmp = _FD_BUDGET_FILE + ".new"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"attempts": attempts}, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, _FD_BUDGET_FILE)
+            except Exception as e:
+                print("[天机] Football-Data 下载预算落盘失败，已暂停自动下载（保留旧缓存）: %r" % (e,), flush=True)
+                return False  # 预算落盘失败就不下载，宁可缺数据不超限
+            return True
+        finally:
+            try:
+                import fcntl as _fcntl
+                _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_UN)
+            except Exception:
+                pass
+            lock_f.close()
 
 def _fd_rows():
     # 内存缓存3天内直接用；过期先读持久缓存，再看预算决定是否下载
