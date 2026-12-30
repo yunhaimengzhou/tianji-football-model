@@ -43,7 +43,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 CACHE_FILE = os.path.join(DATA_DIR, "cache.json")
 COLLECT_STATS_FILE = os.path.join(DATA_DIR, "collect_stats.jsonl")
-PANEL_VERSION = "2026-12-30-oss13"
+PANEL_VERSION = "2026-12-30-oss14"
 DISPLAY_MODEL_VERSION = "additive-devig@" + PANEL_VERSION  # 展示基准标识（账本锁定记录用）
 SNAPSHOT_FILE = os.path.join(DATA_DIR, "snapshots.jsonl")
 SIGNAL_FILE = os.path.join(DATA_DIR, "signals.jsonl")  # 公开信号影子记录
@@ -2673,6 +2673,38 @@ def _is_void_match_status(detail):
     return any(t in _VOID_STATUS_TOKENS for t in re.findall(r"[a-z]+", d))
 
 
+_EXTRA_STATUS_TOKENS = {"aet", "pen", "pens", "penalty", "penalties"}
+_FINAL_STATUS_NAMES = {"STATUS_FULL_TIME", "STATUS_FINAL", "STATUS_FT",
+                       "FULL_TIME", "FINAL", "FT"}
+_FINAL_STATUS_DETAILS = {"ft", "full time", "full-time", "final"}
+
+
+def _match_finish_kind(ev):
+    """完场类型单一判定（正式/影子共用，Codex oss13）：
+    void=延期取消作废；extra=加时/点球（须核90分钟比分）；
+    final=常规时间完场；unknown=状态缺失/无法识别（挂待结算不猜）。
+    结构化 statusName 优先，描述只作辅助；明确点球状态即使描述
+    为空或仅 Pen 也判 extra，未知完场不得仅凭 state=post 结算。"""
+    name = str((ev or {}).get("statusName") or "").strip().upper()
+    detail = str((ev or {}).get("statusDetail") or "").strip().lower()
+    combined = (detail + " " + name.lower()).strip()
+    if _is_void_match_status(combined):
+        return "void"
+    name_tokens = set(re.findall(r"[A-Z]+", name))
+    detail_tokens = set(re.findall(r"[a-z]+", detail))
+    if (name_tokens & {"PEN", "PENS", "AET", "EXTRA", "PENALTY"}
+            or detail_tokens & _EXTRA_STATUS_TOKENS
+            or "extra time" in detail or "after extra" in detail
+            or "penalt" in detail):
+        return "extra"
+    if name in _FINAL_STATUS_NAMES or detail in _FINAL_STATUS_DETAILS:
+        return "final"
+    # 结构化名含 FINAL/FULL 且无加时点球标记：常规完场
+    if "FINAL" in name_tokens or {"FULL", "TIME"} <= name_tokens:
+        return "final"
+    return "unknown"
+
+
 def settle_ledger(espn_events):
     """刷新时自动结算：只动待结算条目（幂等），完场才结算，
     延期/取消记作废，比分查不到挂待结算。失败不拖垮面板。"""
@@ -2685,18 +2717,18 @@ def settle_ledger(espn_events):
             ev = _ledger_event(entry, espn_events or [])
             if not ev or ev.get("state") != "post":
                 continue
-            detail = ((ev.get("statusDetail") or "") + " "
-                      + (ev.get("statusName") or "")).lower()
-            if _is_void_match_status(detail):
+            kind = _match_finish_kind(ev)
+            if kind == "void":
                 entry.update({"score": "—", "result": "作废", "return": None,
                               "settledAt": now_bj().strftime("%Y-%m-%d %H:%M:%S")})
                 changed = True
                 continue
             # 竞彩按90分钟结算：加时/点球场ESPN比分含加时进球，
-            # 不自动结，挂待结算并注明需人工核90分钟比分。
-            if any(k in detail for k in ("aet", "pens", "extra time",
-                                         "penalt", "after extra")):
-                note = "加时/点球场，需核90分钟比分后人工结算"
+            # 不自动结；未知完场状态同样挂起，绝不凭 post 猜结。
+            if kind in ("extra", "unknown"):
+                note = ("加时/点球场，需核90分钟比分后人工结算"
+                        if kind == "extra"
+                        else "完场状态未知，需核90分钟比分后人工结算")
                 if entry.get("settleNote") != note:
                     entry["settleNote"] = note
                     changed = True
@@ -2733,6 +2765,7 @@ def settle_ledger(espn_events):
 SHADOW_COEF_FILE = os.path.join(DATA_DIR, "shadow_v51.json")
 SHADOW_LEDGER_FILE = os.path.join(DATA_DIR, "shadow_ledger.json")
 SHADOW_CAND_FILE = os.path.join(DATA_DIR, "shadow_candidates.json")
+SHADOW_ELIG_FILE = os.path.join(DATA_DIR, "shadow_eligibility.json")
 SHADOW_CUTOFF_HOURS = 6
 SHADOW_SNAPSHOT_MAX_MIN = 15      # 候选快照距截点最长新鲜度
 SHADOW_COEF_MAX_AGE_DAYS = 3      # 系数超过此年龄 B1/C 记缺失
@@ -2855,6 +2888,9 @@ def _shadow_freshness(coef, at=None, league_code=None):
     # 逐联赛新鲜度（2026-12-30 Gemini阻断2）：联赛trainThrough优先，
     # 全局仅兜底。滞后>7天且(未采集/有未映射完场/窗口前缺口>7天)
     # 才stale；已采集且完整（冬歇无赛事）不因日期旧误杀。
+    gap_present = bool(league_code and isinstance(
+        (coef.get("leagueGaps") or {}).get(league_code), dict)
+        and (coef.get("leagueGaps") or {}).get(league_code))
     gap = ((coef.get("leagueGaps") or {}).get(league_code) or {}) \
         if league_code else {}
     league_through = gap.get("trainThrough") or \
@@ -2869,7 +2905,20 @@ def _shadow_freshness(coef, at=None, league_code=None):
         lag_days = None
     unmapped = gap.get("cumulativeUnmappedMatches")
     if unmapped is None:
-        unmapped = gap.get("unmappedMatches") or 0
+        unmapped = gap.get("unmappedMatches")  # 缺失=未知，不按0假装完整
+    fetch_errors = gap.get("fetchErrors")
+    # 完整性三态（Codex oss13）：complete 须有联赛报告、已采集、
+    # 未映射数已知为0、无未解决抓取失败；incomplete=已知缺场；
+    # 其余（缺报告/未采集/未映射未知/抓取失败无补查证明）=unknown，
+    # unknown 与 incomplete 一样不进健康主对照池。
+    if unmapped:
+        completeness = "incomplete"
+    elif (gap_present and gap.get("espnCollected") is True
+            and unmapped == 0 and fetch_errors == []
+            and league_through):
+        completeness = "complete"
+    else:
+        completeness = "unknown"
     reasons = []
     if coef_age_hours is None:
         reasons.append("coef_generated_unknown")
@@ -2886,16 +2935,32 @@ def _shadow_freshness(coef, at=None, league_code=None):
             reasons.append("league_unmapped_lag_gt_7d")
         elif (gap.get("preWindowGapDays") or 0) > 7:
             reasons.append("league_prewindow_gap_lag_gt_7d")
+    completeness_reasons = []
+    if league_code and not gap_present:
+        completeness_reasons.append("league_gap_report_missing")
+    if league_code and gap_present and gap.get("espnCollected") is not True:
+        completeness_reasons.append("league_not_collected")
+    if league_code and unmapped is None:
+        completeness_reasons.append("league_unmapped_unknown")
+    if fetch_errors:
+        completeness_reasons.append("league_fetch_errors_unresolved")
+    if league_code and not league_through:
+        completeness_reasons.append("league_train_through_unknown")
     return {"trainDataThrough": train_through,
             "globalTrainDataThrough": coef.get("trainDataThrough"),
             "leagueCodeFreshness": league_code,
             "leagueTrainThrough": league_through,
             "leagueEspnCollected": gap.get("espnCollected"),
             "leagueUnmappedMatches": unmapped,
-            "leagueIncomplete": bool(unmapped),
-            # 三状态分离：新鲜/完整/可用。incomplete（如比甲9/27）
-            # 即使新鲜也不进健康主对照池，影子记录与全覆盖不受影响。
-            "leagueHealthyEligible": not reasons and not unmapped,
+            "leagueCompleteness": completeness,
+            "leagueIncomplete": (True if completeness == "incomplete"
+                                 else False if completeness == "complete"
+                                 else None),
+            "leagueCompletenessReasons": completeness_reasons,
+            # 三状态分离：新鲜/完整/可用。只有确认完整且不stale
+            # 才进健康主对照池；unknown 不假装完整。
+            "leagueHealthyEligible": (not reasons
+                                      and completeness == "complete"),
             "coefGeneratedAt": generated_raw,
             "coefAgeHours": coef_age_hours,
             "trainDataLagDays": lag_days,
@@ -3002,16 +3067,16 @@ def _shadow_settle(entries, espn_events):
         ev = _ledger_event(e, espn_events or [])
         if not ev or ev.get("state") != "post":
             continue
-        detail = ((ev.get("statusDetail") or "") + " "
-                  + (ev.get("statusName") or "")).lower()
-        if _is_void_match_status(detail):
+        kind = _match_finish_kind(ev)
+        if kind == "void":
             e.update({"status": "void", "score": "—", "result": None,
                       "settledAt": now_bj().strftime("%Y-%m-%d %H:%M:%S")})
             changed = True
             continue
-        if any(k in detail for k in ("aet", "pens", "extra time",
-                                     "penalt", "after extra")):
-            note = "加时/点球场，需核90分钟比分后人工结算"
+        if kind in ("extra", "unknown"):
+            note = ("加时/点球场，需核90分钟比分后人工结算"
+                    if kind == "extra"
+                    else "完场状态未知，需核90分钟比分后人工结算")
             if e.get("settleNote") != note:
                 e["settleNote"] = note
                 changed = True
@@ -3043,16 +3108,21 @@ def shadow_tick(matches, espn_events):
     """每轮刷新调用（异常由调用方隔离）：截点前预存候选，截点后固定
     最后一条合格候选进独立记录表；漏锁登记原因不补录；自动结算。
     合格条件（逐场停售检查）：cutoff<buyEndTime 且候选快照距截点
-    <=15分钟；cutoff>=停售（或停售时间缺失无法核实）单列
-    missed reason=cutoff_after_buy_end，不混入 stale_snapshot。"""
+    <=15分钟。概率候选与资格记录分离（Codex oss13）：截点前每轮
+    更新 shadow_eligibility.json（最新停售/在售状态，即使停售下架
+    不再生成预测也更新）；finalize 用截点前已收到的资格判定，
+    提前停售的旧候选不得锁定。停售时间缺失单列 buy_end_unknown，
+    与 cutoff_after_buy_end 分开统计。"""
     with _SHADOW_LOCK:
         coef = _shadow_load_coef()
         ledger = _shadow_load_json(SHADOW_LEDGER_FILE,
                                    {"entries": [], "missed": []})
         cands = _shadow_load_json(SHADOW_CAND_FILE, {})
-        if ledger is None or cands is None or \
+        elig = _shadow_load_json(SHADOW_ELIG_FILE, {})
+        if ledger is None or cands is None or elig is None or \
                 not isinstance(ledger, dict) or \
-                not isinstance(cands, dict):
+                not isinstance(cands, dict) or \
+                not isinstance(elig, dict):
             print("[天机] 影子记录文件损坏，影子暂停（不覆写）", flush=True)
             return {"paused": True}
         entries = ledger.setdefault("entries", [])
@@ -3060,18 +3130,35 @@ def shadow_tick(matches, espn_events):
         known = {e.get("key") for e in entries} | \
             {e.get("key") for e in missed}
         now = now_bj().replace(tzinfo=None)
-        changed = cand_changed = False
+        changed = cand_changed = elig_changed = False
 
-        def finalize(meta, cand, cutoff):
+        def finalize(meta, cand, cutoff, elig_rec=None):
             nonlocal changed
-            buy_end_raw = (cand or {}).get("buyEndTime") or \
-                meta.get("buyEndTime")
-            buy_end = _shadow_parse_dt(buy_end_raw)
+            # 资格以截点前已收到的最新记录为准；截点后才收到的
+            # 更正不回写（防事后信息污染前瞻判定），但截点前已
+            # 确认提前停售必须拦下旧候选。
+            elig_rec = elig_rec or {}
+            elig_at = _shadow_parse_dt(elig_rec.get("observedAt"))
+            elig_known = elig_at is not None and elig_at <= cutoff
+            cand_buy = _shadow_parse_dt((cand or {}).get("buyEndTime"))
+            meta_buy = _shadow_parse_dt(meta.get("buyEndTime"))
+            elig_buy = (_shadow_parse_dt(elig_rec.get("buyEndTime"))
+                        if elig_known else None)
+            known_buys = [b for b in (cand_buy, elig_buy) if b]
+            buy_end = min(known_buys) if known_buys else meta_buy
+            buy_end_raw = (elig_rec.get("buyEndTime")
+                           if elig_known and elig_buy else
+                           (cand or {}).get("buyEndTime")
+                           or meta.get("buyEndTime"))
             pat = _shadow_parse_dt(
                 (cand or {}).get("snapshotAt")
                 or (cand or {}).get("predictedAt")) if cand else None
-            if buy_end is None or not cutoff < buy_end:
+            if buy_end is None:
+                reason = "buy_end_unknown"
+            elif not cutoff < buy_end:
                 reason = "cutoff_after_buy_end"
+            elif elig_known and elig_rec.get("onSale") is False:
+                reason = "sale_ended_before_cutoff"
             elif cand is None:
                 reason = "no_precutoff_snapshot"
             elif pat is None or pat > cutoff:
@@ -3095,6 +3182,8 @@ def shadow_tick(matches, espn_events):
                         round((cutoff - pat).total_seconds() / 60.0, 1)
                         if pat is not None else None),
                     "b1Stale": (cand or {}).get("b1Stale"),
+                    "eligibilityObservedAt": elig_rec.get("observedAt"),
+                    "eligibilityOnSale": elig_rec.get("onSale"),
                     "reason": reason,
                     "registeredAt": now.strftime("%Y-%m-%d %H:%M:%S")})
             else:
@@ -3120,6 +3209,21 @@ def shadow_tick(matches, espn_events):
             if buy_end is not None and buy_end <= now:
                 on_sale = False
             if now <= cutoff:
+                # 资格记录每轮更新（停售/下架/改期也更新），与
+                # 概率候选分离；finalize 只认截点前已收到的版本。
+                elig[key] = {
+                    "key": key, "saleDay": m.get("dayKey"),
+                    "code": m.get("jcCode"), "league": m.get("league"),
+                    "home": m.get("home"), "away": m.get("away"),
+                    "kickoff": m.get("kickoff"),
+                    "buyEndTime": m.get("buyEndTime"),
+                    "onSale": bool(on_sale and m.get("state") == "pre"),
+                    "isEnd": bool(m.get("isEnd")),
+                    "isActive": m.get("isActive"),
+                    "state": m.get("state"),
+                    "cutoffAt": cutoff.strftime("%Y-%m-%d %H:%M:%S"),
+                    "observedAt": now.strftime("%Y-%m-%d %H:%M:%S")}
+                elig_changed = True
                 if on_sale and m.get("state") == "pre":
                     pred = shadow_predict(coef, m)
                     cands[key] = {
@@ -3152,6 +3256,10 @@ def shadow_tick(matches, espn_events):
                         "leagueUnmappedMatches": pred.get(
                             "leagueUnmappedMatches"),
                         "leagueIncomplete": pred.get("leagueIncomplete"),
+                        "leagueCompleteness": pred.get(
+                            "leagueCompleteness"),
+                        "leagueCompletenessReasons": pred.get(
+                            "leagueCompletenessReasons"),
                         "leagueHealthyEligible": pred.get(
                             "leagueHealthyEligible"),
                         "b1StaleReasons": pred.get("b1StaleReasons"),
@@ -3163,11 +3271,15 @@ def shadow_tick(matches, espn_events):
             cand = cands.pop(key, None)
             if cand is not None:
                 cand_changed = True
+            elig_rec = elig.pop(key, None)
+            if elig_rec is not None:
+                elig_changed = True
             finalize({"key": key, "saleDay": m.get("dayKey"),
                       "code": m.get("jcCode"), "league": m.get("league"),
                       "home": m.get("home"), "away": m.get("away"),
                       "kickoff": m.get("kickoff"),
-                      "buyEndTime": m.get("buyEndTime")}, cand, cutoff)
+                      "buyEndTime": m.get("buyEndTime")}, cand, cutoff,
+                     elig_rec)
         # 场次停售下架后不在 matches 里：过截点的孤儿候选同样收尾，
         # 否则漏锁永远不登记、候选文件只增不减
         for key in list(cands.keys()):
@@ -3185,18 +3297,44 @@ def shadow_tick(matches, espn_events):
                 continue
             cands.pop(key, None)
             cand_changed = True
+            elig_rec = elig.pop(key, None)
+            if elig_rec is not None:
+                elig_changed = True
             finalize({"key": key, "saleDay": cand.get("saleDay"),
                       "code": cand.get("code"),
                       "league": cand.get("league"),
                       "home": cand.get("home"), "away": cand.get("away"),
                       "kickoff": cand.get("kickoff"),
-                      "buyEndTime": cand.get("buyEndTime")}, cand, cutoff)
+                      "buyEndTime": cand.get("buyEndTime")}, cand, cutoff,
+                     elig_rec)
+        # 只有资格记录、无候选的场次（停售下架后消失）过截点同样
+        # 登记漏锁，不让应锁场次从分母里消失
+        for key in list(elig.keys()):
+            if key in known:
+                elig.pop(key, None)
+                elig_changed = True
+                continue
+            rec = elig.get(key) or {}
+            cutoff = _shadow_parse_dt(rec.get("cutoffAt"))
+            if cutoff is None or now <= cutoff:
+                continue
+            elig.pop(key, None)
+            elig_changed = True
+            finalize({"key": key, "saleDay": rec.get("saleDay"),
+                      "code": rec.get("code"),
+                      "league": rec.get("league"),
+                      "home": rec.get("home"), "away": rec.get("away"),
+                      "kickoff": rec.get("kickoff"),
+                      "buyEndTime": rec.get("buyEndTime")}, None, cutoff,
+                     rec)
         if _shadow_settle(entries, espn_events):
             changed = True
         if changed:
             _shadow_save_json(SHADOW_LEDGER_FILE, ledger)
         if cand_changed:
             _shadow_save_json(SHADOW_CAND_FILE, cands)
+        if elig_changed:
+            _shadow_save_json(SHADOW_ELIG_FILE, elig)
         return {"entries": len(entries), "missed": len(missed),
                 "candidates": len(cands),
                 "coefVersion": (coef or {}).get("version")}
@@ -3217,8 +3355,12 @@ def shadow_summary():
     entries = ledger.get("entries") or []
     done = [e for e in entries if e.get("status") == "settled"
             and e.get("result") in ("home", "draw", "away")]
-    healthy_done = [e for e in done if e.get("b1Stale") is False
-                    and e.get("leagueIncomplete") is False]
+    def _is_healthy(e):
+        return (e.get("b1Stale") is False
+                and e.get("leagueIncomplete") is False
+                and e.get("leagueCompleteness") == "complete"
+                and e.get("leagueHealthyEligible") is True)
+    healthy_done = [e for e in done if _is_healthy(e)]
     incomplete_done = [e for e in done
                        if e.get("leagueIncomplete") is True]
     unknown_incomplete_done = [e for e in done
@@ -3287,8 +3429,7 @@ def shadow_summary():
                 "coverageB1": (round(b1 / len(rows_entries), 4)
                                if rows_entries else None)}
 
-    healthy_entries = [e for e in entries if e.get("b1Stale") is False
-                       and e.get("leagueIncomplete") is False]
+    healthy_entries = [e for e in entries if _is_healthy(e)]
     missed_rows = ledger.get("missed") or []
     missed_by_reason = {}
     for e in missed_rows:
@@ -3298,6 +3439,36 @@ def shadow_summary():
     fresh = _shadow_freshness(coef)
     cov_full = _coverage(entries, done)
     cov_healthy = _coverage(healthy_entries, healthy_done)
+    # 有效覆盖率（Codex oss13）：分母=全部应锁合资格场次
+    # （已锁定 + 技术漏锁），不以已锁定为分母自证100%。
+    # 停售/停售未知属不可评估，单列不进分母。
+    _tech_reasons = {"no_precutoff_snapshot", "stale_snapshot",
+                     "candidate_after_cutoff"}
+    _uneval_reasons = {"cutoff_after_buy_end", "buy_end_unknown",
+                       "sale_ended_before_cutoff"}
+    technical_missed = sum(1 for e in missed_rows
+                           if e.get("reason") in _tech_reasons)
+    unevaluable = sum(1 for e in missed_rows
+                      if e.get("reason") in _uneval_reasons)
+    eligible_total = len(entries) + technical_missed
+    healthy_b1 = sum(1 for e in healthy_entries
+                     if (e.get("probs") or {}).get("B1"))
+    healthy_b1c = sum(1 for e in healthy_entries
+                      if (e.get("probs") or {}).get("B1")
+                      and (e.get("probs") or {}).get("C"))
+    effective = {
+        "eligibleTotal": eligible_total,
+        "locked": len(entries),
+        "technicalMissed": technical_missed,
+        "unevaluable": unevaluable,
+        "healthyB1": healthy_b1,
+        "healthyB1C": healthy_b1c,
+        "coverageHealthyB1": (round(healthy_b1 / eligible_total, 4)
+                              if eligible_total else None),
+        "coverageHealthyB1C": (round(healthy_b1c / eligible_total, 4)
+                               if eligible_total else None),
+        "note": "分母=已锁定+技术漏锁；停售/停售未知不可评估单列",
+    }
     return {"locked": len(entries), "settled": len(done),
             "settledHealthy": len(healthy_done),
             "settledIncomplete": len(incomplete_done),
@@ -3310,7 +3481,11 @@ def shadow_summary():
             "missedByReason": missed_by_reason,
             "coverageB1": cov_full["coverageB1"],
             "coverageB1Healthy": cov_healthy["coverageB1"],
-            "coverage": {"healthy": cov_healthy, "full": cov_full},
+            "coverage": {"healthy": cov_healthy, "full": cov_full,
+                         "effective": effective,
+                         "lockedScopeNote": "healthy/full为已锁定内"
+                                            "B1可用率，有效覆盖率看"
+                                            "coverage.effective"},
             "mainScope": "healthy_only_excl_stale_incomplete_and_unknown",
             "models": _models(healthy_done), "common": _pair(healthy_done),
             "modelsFull": _models(done), "commonFull": _pair(done),
